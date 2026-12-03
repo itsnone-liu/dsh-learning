@@ -37,6 +37,7 @@ const clip = (s, n) => {
  */
 export function selectSeeds(db, {
   n = 6, openPercent = 40, windowDays = 30, day = new Date().toISOString().slice(0, 10),
+  respectHistory = true,
 } = {}) {
   const since = Date.now() - windowDays * 86_400_000;
   const seeds = [];
@@ -45,11 +46,13 @@ export function selectSeeds(db, {
   // first and the system never looks at work that simply went well (review §2).
   // Do not research the same seed night after night: without this, every run picks
   // the same "most recent failure" and the budget is spent re-confirming NOTHING.
-  const researched = new Set(
-    db.prepare('SELECT DISTINCT seed_ref FROM research_trail WHERE at >= ?')
-      .all(Date.now() - 14 * 86_400_000)
-      .map((r) => r.seed_ref),
-  );
+  const researched = respectHistory
+    ? new Set(
+      db.prepare('SELECT DISTINCT seed_ref FROM research_trail WHERE at >= ?')
+        .all(Date.now() - 14 * 86_400_000)
+        .map((r) => r.seed_ref),
+    )
+    : new Set();
   const openQuota = Math.max(1, Math.round((n * openPercent) / 100));
   const failureCap = Math.max(0, n - openQuota);
   const push = (seed, cap = n) => {
@@ -253,7 +256,13 @@ export async function researchSeed(db, config, seed, {
     const parsed = parseResearch(text);
     if (parsed.error) {
       stats.error = `parse:${parsed.error}`;
-      recordTrail(db, { seed_kind: seed.kind, seed_ref: seed.ref, round, conclusion: 'parse_error', note: parsed.error });
+      // Keep the raw text: "not_json" alone tells you nothing about WHY, and a model
+      // that drifts into prose under a forced conclusion is a different problem from
+      // a malformed object.
+      recordTrail(db, {
+        seed_kind: seed.kind, seed_ref: seed.ref, round,
+        conclusion: 'parse_error', note: clip(`${parsed.error} :: ${text}`, 900),
+      });
       break;
     }
 
@@ -353,10 +362,10 @@ export function applyConclusion(db, seed, conclusion) {
 export async function runResearch(db, config, {
   seeds: seedCount = config.researchSeedsPerRun, completeFn = complete, dryRun = false,
   openPercent = config.researchOpenSampleRatio, day = new Date().toISOString().slice(0, 10),
-  log = () => {},
+  respectHistory = true, log = () => {},
 } = {}) {
   try { ensureEpisodeIndex(db); } catch { /* readonly store: skip */ }
-  const seeds = selectSeeds(db, { n: seedCount, openPercent, day });
+  const seeds = selectSeeds(db, { n: seedCount, openPercent, day, respectHistory });
   const stats = { seeds: seeds.length, openSamples: 0, calls: 0, toolCalls: 0, conclusions: {}, errors: [], dryRun };
   for (const seed of seeds) {
     if (seed.kind === 'open_sample') stats.openSamples += 1;

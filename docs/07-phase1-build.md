@@ -297,3 +297,29 @@ understood    6 个会话 / 488 episode   （读出了被引用的知识）
 
 注意 `understood` 只占 6/42 个会话，却覆盖 78% 的 episode——长会话贡献了绝大多数知识，
 短会话大多是杂事。这也解释了为什么"按 session 学"是必要的：知识密度在长会话里。
+
+### 9.5 三个模型在同一批研究任务上的对照（2026-12-03）
+
+用户要求用 `gpt-6.1-sol` + `reasoning_effort: high`（经本机 codex-proxy，ChatGPT 订阅额度）再跑一次。
+
+| 模型 | 种子 | 模型调用 | 工具调用 | 用时 | 新认知 | 每调用耗时 |
+|---|---|---|---|---|---|---|
+| `deepseek-v4.1-flash`（首跑） | 8 | 24 | 48 | 60 s | 7（含低质量单会话条目） | 2.5 s |
+| `deepseek-v4-pro`（thinking off） | 4 | 9 | 15 | 48 s | 1 | 5.3 s |
+| `gpt-6.1-sol`（effort=high） | 4 | 11 | 20 | 165 s | 2（其中 1 条 insight 直接 active） | 15.0 s |
+
+**质量差异是可见的**，摘两条 sol 产出：
+
+- `[active/insight 0.78]` *child-memory-mcp*：本地协议正确性、云端工具注册、设备到记忆的链路是**三个独立的验收门**——
+  首轮 13 个测试通过只证明离线服务成立，不证明账号/设备接入。证据跨 2 个 session。
+- `[candidate/lesson 0.78]` thesis-reviser2 的 `MG_WORD_LIMITS` 只在提示词里、没有校验，产出仍 ~9,500 字；
+  但它同时**找到并写下了反例**："Mechanical 到了 8,211 字，说明并非所有输出都偏短，这收窄了该结论"。
+  这正是"先找反例再断言"的行为，不是巧合——提示词要求了，它真的做了。
+
+代价：单次调用 15 s（pro 的 3 倍、flash 的 6 倍），4 个种子 2.7 分钟。夜间预算下可接受，
+但**默认仍是 pro**；sol 用 `DSH_LEARNING_MODEL_RESEARCH=gpt-6.1-sol` + `DSH_LEARNING_BASE_URL=http://127.0.0.1:8788/v1`
++ `DSH_LEARNING_EXTRA_BODY='{"reasoning_effort":"high"}'` 切换（三条 env 即可，无代码改动）。
+
+顺带修的两件事：`enable_thinking` 现在只在 DashScope 端点上发送（发给 OpenAI 兼容端点会 400），
+请求体支持 `DSH_LEARNING_EXTRA_BODY` 注入任意厂商参数；`--redo` 可忽略 14 天跳过名单，
+用于同一批种子上做模型 A/B。

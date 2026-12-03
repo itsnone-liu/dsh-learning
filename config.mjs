@@ -75,6 +75,12 @@ export const config = {
     // Batch extraction is a classification task; a reasoning chain costs the whole
     // output budget and yields an empty answer on this endpoint. See learner/llm.mjs.
     disableThinking: process.env.DSH_LEARNING_THINKING !== 'on',
+    // Per-provider request extras. DashScope needs enable_thinking:false; an
+    // OpenAI-compatible endpoint (codex-proxy) instead wants reasoning_effort.
+    // Kept as raw JSON so a new provider needs no code change.
+    extraBody: (() => {
+      try { return JSON.parse(process.env.DSH_LEARNING_EXTRA_BODY || '{}'); } catch { return {}; }
+    })(),
     maxPromptChars: int('DSH_LEARNING_LLM_PROMPT_CHARS', 14000),
     maxCallsPerRun: int('DSH_LEARNING_LLM_CALLS', 20),
   },

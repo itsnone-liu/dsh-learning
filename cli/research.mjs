@@ -23,6 +23,8 @@ function arg(name, fallback) {
 const dryRun = Boolean(arg('dry-run', false));
 const seeds = Number(arg('seeds', config.researchSeedsPerRun));
 const openPercent = Number(arg('open', config.researchOpenSampleRatio));
+// --redo: ignore the 14-day skip list. Used to compare two models on the SAME seeds.
+const redo = Boolean(arg('redo', false));
 
 if (isPaused()) {
   console.log(JSON.stringify({ paused: true }));
@@ -33,7 +35,7 @@ const db = openStore(config.dbPath);
 ensureEpisodeIndex(db);
 
 if (dryRun) {
-  const picked = selectSeeds(db, { n: seeds, openPercent });
+  const picked = selectSeeds(db, { n: seeds, openPercent, respectHistory: !redo });
   console.log(JSON.stringify({
     dryRun: true,
     seeds: picked.map((s) => ({
@@ -46,7 +48,7 @@ if (dryRun) {
 
 const started = Date.now();
 const stats = await runResearch(db, config, {
-  seeds, openPercent,
+  seeds, openPercent, respectHistory: !redo,
   log: (rec) => console.log(JSON.stringify(rec)),
 });
 const summary = {

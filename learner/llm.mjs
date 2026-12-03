@@ -61,6 +61,10 @@ export function isContentBlocked(error) {
  * Copy a config with one task tier applied. Every call site names its tier so the
  * model choice is visible at the point of use, not buried in a global.
  */
+function isDashScope(baseURL = '') {
+  return /aliyuncs\.com|dashscope/i.test(baseURL);
+}
+
 export function withModel(cfg, tier) {
   const model = cfg.models?.[tier];
   return model ? { ...cfg, model } : cfg;
@@ -102,7 +106,10 @@ export async function complete(prompt, cfg, { system = '', temperature = 0 } = {
     // deleted real work from the corpus.
     // `enable_thinking:false` is honoured by the endpoint (verified: 0 reasoning
     // tokens, direct answer). Batch extraction does not need a chain of thought.
-    ...(cfg.disableThinking === false ? {} : { enable_thinking: false }),
+    // enable_thinking is a DashScope parameter. Sending it to an OpenAI-compatible
+    // endpoint is at best ignored and at worst a 400, so it is provider-scoped.
+    ...(isDashScope(cfg.baseURL) && cfg.disableThinking !== false ? { enable_thinking: false } : {}),
+    ...(cfg.extraBody ?? {}),
   };
   const url = `${cfg.baseURL.replace(/\/$/, '')}/chat/completions`;
 
