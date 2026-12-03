@@ -14,7 +14,8 @@
 | 凭据脱敏 | `lib/redact.mjs` | ✅ 10 类形状（含飞书密文、Bearer、env 赋值、PEM） |
 | 存储（5 表 + FTS5） | `store/db.mjs` | ✅ 可重建派生索引 |
 | 采集（turn→episode） | `collector/{collect,normalize}.mjs` | ✅ 幂等、按预算续跑、容忍归档 |
-| 观察者（LLM） | `learner/{llm,observe,prompts,parse}.mjs` | ✅ 严格解析、连续失败即停 |
+| 观察者（LLM，逐集） | `learner/{llm,observe,prompts,parse}.mjs` | ✅ 严格解析、连续失败即停（**已被 session 单位取代**，保留作单轮调试）|
+| 观察者（LLM，按 session） | `learner/{observe-session,sessionize}.mjs` | ✅ 一次调用学整段会话；超长会话走 map-reduce |
 | 闸门（确定性） | `learner/curate.mjs` | ✅ 证据必填、假设永不自动、事实需**事后**验证、容量上限 |
 | 影子召回 | `recall/recall.mjs` | ✅ 只记录"会注入什么"，不注入 |
 | 评估报告 | `cli/report.mjs` | ✅ 五环节 + 重复无效探索基线 |
@@ -101,3 +102,58 @@ bin/dsh-learning pause|resume     # 暂停/恢复（PAUSE 文件，秒级生效�
 4. **影子召回命中率低**（2/29）：因为认知库只有 11 条，且查询是完整用户首句——这正好说明需要 embedding 与查询改写，暂不优化。
 5. **注入未启用**：Phase 2 才做，且必须先有"影子 vs 实际行为"的对照数据。
 6. `parseRejected` 每轮 10 行左右，多数是模型的前言/解释行（被逐行丢弃，不影响批次）——属于预期行为，但若某天涨到几十行，说明提示词漂了。
+
+---
+
+## 7. 2026-12-03b · P2-0：学习单位从 episode 换成 session
+
+### 7.1 为什么换
+
+逐集观察的结构性后果（实测）：episode 平均 3,410 字符（attempts 占 2,720），prompt 上限 14,000 → 一次最多 4 集；
+积压 573 集 ÷ 每晚 10 次 = **57 晚**；而且单集视角**看不见"同一件事在同一会话里失败了两次"**。
+622 集里 546 集属于 stock-selector-v2，3 个超长会话占 368 集（59%）——单位不换，加预算也救不回来。
+
+### 7.2 实测结果（一次跑完）
+
+```
+单位    ：39 个 session（573 待学 episode 全部覆盖，包括 146/119/103 集的三个巨无霸）
+调用    ：197 次（3 次冒烟 + 13 + 156 + 25）      墙钟：≈8.6 分钟
+输入    ：≈66 万字符 ≈ 22 万 token（原方案逐集估算 ≈65 万 token 且要 57 晚）
+结果    ：34 个 session 判 NONE，4 个出候选，1 个部分被内容审核拦截
+认知    ：11 → 22 条（active 5 → 10，candidate 6 → 12）
+覆盖    ：pending session 0，未观察 episode 0，episode_fts 622 行
+```
+
+水位线（`sessions_learned.learned_until`）验证：再跑一次 backfill，`sessions=0`、`calls=0`。
+
+### 7.3 学到的东西变了性质
+
+逐集提取只会产出"某目录存在"。按 session 学之后，出现了必须跨轮才看得出的事实：
+
+- `[active/lesson 0.8]` 写露骨小说正文触发 API 内容过滤（`400 data_inspection_failed`）→ 改走间接写法
+  ——**讽刺的是，正是这条会话被过滤拦住，而这条教训本身被另一个会话学到了**；
+- `[active/lesson 0.8]` dsh-feishu 构造器参数没赋 `this.x`，`?.` 把 null 静默吃掉（提交 be87b91）；
+- `[candidate/lesson 0.6]` `/compact` 失败根因是 profile 窗口设 200K 而模型真实窗口 1M；
+- `[candidate/lesson 0.7]` 经 SSH 启动的桥随 SSH 断开而死，必须从桌面会话启动；
+- `[active/env_fact 0.9]` grok-proxy 监听 127.0.0.1:8798、`/health` 探活；
+- `[active/env_fact 0.85]` 生产 dsh 是 `/opt/dsh-021/...`（0.2.1-rc.3），PATH 里的 0.1.0-rc.7 不是生产。
+
+对照原诊断 F1：这些**全部来自工具轨迹与跨轮对照**，现有 evolve 的评审通道结构上产不出来。
+
+### 7.4 这次踩的 3 个坑
+
+7. **`complete()` 返回 `{text,...}` 而不是字符串**：首轮 backfill 直接 `out.trim()` → `out.trim is not a function`，
+   8 个 chunked 会话全灭。根因是**测试 mock 返回字符串、生产返回对象**（与 2026-09-09 那次"mock 只复刻稳态"同类）。
+   现在 `asText()` 适配两种形状，并加了"用对象形状"的回归测试。
+8. **连续失败计数器被自己清零**：`consecutiveErrors = 0` 写在调用成功之后、空响应检查之前，
+   于是"连续两次空响应"永远数不到 2。空响应现在只在**非空答案**后清零，有专门测试。
+9. **内容审核拦截会把整段会话连坐**：百炼对含露骨内容的输入返回 `400 data_inspection_failed`。
+   现在按 TURN 边界二分重试（深度受限），单集仍被拒则跳过并计数；
+   整段全被拒时以 `digest_mode='blocked'` 关闭该单位（记 `provider_blocked` 信号），
+   避免它永远挂在 pending 队列里每晚重烧预算。实测那个 36 集会话：25 次调用、4 个分块被拦、8 条笔记 salvaged、结论 NONE。
+
+### 7.5 已知限制（本阶段新增）
+
+1. **审核不可用通道的内容永远学不到**（不是我们的 bug，是模型侧的墙）：需要本地模型做兜底，或用"结构摘要"绕开原文。
+2. **NONE 率 34/39**：会话级判断明显更保守。这是设计意图（宁可漏，不可编），但也意味着"每天上下班"的真实工作大多是重复劳动 —— 与"重复无效探索"基线一致。
+3. **L1 笔记质量未抽检**：本次只核了最终候选（11 条都对照证据看过）；35 条 L1 笔记没有逐条评审。

@@ -5,7 +5,8 @@
 
 ```bash
 node --test tests/*.test.mjs     # 35 个用例
-bin/dsh-learning nightly         # 采集+影子召回+观察+晋升+容量治理
+bin/dsh-learning nightly         # 采集+影子召回+按 session 学习+晋升+容量治理
+bin/dsh-learning backfill --budget 240   # 一次性消化历史积压（session 单位，可重入）
 bin/dsh-learning status          # 五环节指标与"重复无效探索"基线
 bin/dsh-learning pause|resume    # 秒级暂停
 ```

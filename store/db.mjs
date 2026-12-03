@@ -27,6 +27,15 @@ const FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS cognition_fts USING fts5(
   tokenize='unicode61'
 );`;
 
+// Episode text index for the researcher loop (docs/08 §3.1 `ep.search`). Contentless
+// and derived exactly like cognition_fts: it can be dropped and rebuilt from
+// `episode` at any time, so a tokenizer change costs a rebuild, not a migration.
+const EPISODE_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
+  doc,
+  content='',
+  tokenize='unicode61'
+);`;
+
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -103,6 +112,21 @@ CREATE TABLE IF NOT EXISTS stage_event (
 );
 CREATE INDEX IF NOT EXISTS stage_event_stage ON stage_event(stage, at DESC);
 
+-- One row per session whose episodes have been learned as a unit (docs/08 §2.3).
+-- learned_until is the max ended_at of the episodes covered: a session is only
+-- re-learned when it grows past that watermark, which is what makes the nightly
+-- run O(new work) instead of O(history).
+CREATE TABLE IF NOT EXISTS sessions_learned (
+  session_id      TEXT PRIMARY KEY,
+  machine_id      TEXT NOT NULL,
+  project         TEXT NOT NULL,
+  learned_until   INTEGER NOT NULL,
+  episodes_learned INTEGER NOT NULL DEFAULT 0,
+  learned_at      INTEGER NOT NULL,
+  digest_mode     TEXT,
+  notes           TEXT
+);
+
 CREATE TABLE IF NOT EXISTS checkpoint (
   machine_id TEXT NOT NULL,
   project    TEXT NOT NULL,
@@ -116,7 +140,10 @@ CREATE TABLE IF NOT EXISTS checkpoint (
 export function openStore(dbPath, { readonly = false } = {}) {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath, { readOnly: readonly });
-  if (!readonly) db.exec(SCHEMA);
+  if (!readonly) {
+    db.exec(SCHEMA);
+    db.exec(EPISODE_FTS_DDL);
+  }
   return db;
 }
 
@@ -285,4 +312,122 @@ export function setCheckpoint(db, machineId, project, { last_time, last_session 
        last_session = excluded.last_session,
        updated_at = excluded.updated_at`,
   ).run(machineId, project, last_time, last_session, Date.now());
+}
+// ─────────────────────────── session units (docs/08 §2) ───────────────────────────
+
+/**
+ * Sessions that still have unlearned work.
+ *
+ * A session is pending when (a) it has episodes that were never observed, or
+ * (b) it grew past its `sessions_learned.learned_until` watermark. Ordering is by
+ * most recent activity so a nightly run with a small limit still learns today's
+ * work first (backfill passes an explicit `order: 'oldest'` instead).
+ */
+export function listPendingSessions(db, { limit = 8, order = 'recent' } = {}) {
+  const dir = order === 'oldest' ? 'ASC' : 'DESC';
+  return db.prepare(
+    `SELECT e.session_id, e.project, e.machine_id,
+            COUNT(*)                        AS episodes,
+            SUM(CASE WHEN e.observed_at IS NULL THEN 1 ELSE 0 END) AS unobserved,
+            MIN(e.started_at)               AS first_at,
+            MAX(e.ended_at)                 AS last_at,
+            MAX(sl.learned_until)           AS learned_until
+       FROM episode e
+       LEFT JOIN sessions_learned sl ON sl.session_id = e.session_id
+      WHERE COALESCE(sl.learned_until, 0) < COALESCE(e.ended_at, e.started_at)
+      GROUP BY e.session_id, e.project, e.machine_id
+      ORDER BY MAX(e.ended_at) ${dir}
+      LIMIT ?`,
+  ).all(limit);
+}
+
+/** Episodes of one session, oldest first — the unit's raw material. */
+export function sessionEpisodes(db, sessionId) {
+  return db.prepare(
+    'SELECT * FROM episode WHERE session_id = ? ORDER BY started_at ASC, episode_id ASC',
+  ).all(sessionId);
+}
+
+/** Unobserved episodes of one session (incremental mode). */
+export function sessionEpisodesAfter(db, sessionId, after = 0) {
+  return db.prepare(
+    `SELECT * FROM episode WHERE session_id = ? AND COALESCE(ended_at, started_at) > ?
+      ORDER BY started_at ASC, episode_id ASC`,
+  ).all(sessionId, after);
+}
+
+export function getSessionLearned(db, sessionId) {
+  return db.prepare('SELECT * FROM sessions_learned WHERE session_id = ?').get(sessionId) ?? null;
+}
+
+export function markSessionLearned(db, {
+  session_id, machine_id, project, learned_until, episodes_learned, digest_mode = null, notes = null,
+}) {
+  db.prepare(
+    `INSERT INTO sessions_learned(session_id, machine_id, project, learned_until,
+       episodes_learned, learned_at, digest_mode, notes)
+     VALUES(?,?,?,?,?,?,?,?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       learned_until = MAX(sessions_learned.learned_until, excluded.learned_until),
+       episodes_learned = sessions_learned.episodes_learned + excluded.episodes_learned,
+       learned_at = excluded.learned_at,
+       digest_mode = excluded.digest_mode,
+       notes = excluded.notes`,
+  ).run(session_id, machine_id, project, learned_until, episodes_learned, Date.now(), digest_mode, notes);
+}
+
+// ─────────────────────── episode text index (docs/08 §3.1) ───────────────────────
+
+/**
+
+ * Keep the derived episode index in step with the base table.
+ *
+ * A contentless FTS5 table cannot be updated or deleted row-by-row, so surgery on
+ * one episode is not an option: we track how many rows were indexed and rebuild
+ * wholesale when the counts diverge. Measured cost on 622 episodes: well under a
+ * second, and it runs once per nightly/research process, not per episode.
+ */
+export function ensureEpisodeIndex(db, { force = false } = {}) {
+  const live = db.prepare('SELECT COUNT(*) AS c FROM episode').get().c;
+  const indexed = Number(getMeta(db, 'episode_index_rows', '-1'));
+  if (!force && indexed === live) return 0;
+  const built = rebuildEpisodeIndex(db);
+  setMeta(db, 'episode_index_rows', built);
+  return built;
+}
+
+/** Rebuild the derived episode index from base rows (contentless FTS: drop + recreate). */
+export function rebuildEpisodeIndex(db, { batch = 500 } = {}) {
+  db.exec('DROP TABLE IF EXISTS episode_fts');
+  db.exec(EPISODE_FTS_DDL);
+  const rows = db.prepare(
+    'SELECT rowid, episode_id, objective, attempts, result, project FROM episode ORDER BY rowid',
+  ).all();
+  const stmt = db.prepare('INSERT INTO episode_fts(rowid, doc) VALUES(?, ?)');
+  let n = 0;
+  for (const r of rows) {
+    stmt.run(r.rowid, encodeText(r.objective ?? '', r.attempts ?? '', r.result ?? '', r.project ?? ''));
+    if (++n % batch === 0) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+  }
+  return n;
+}
+
+/**
+ * Search historical episodes. This is the primitive the researcher loop is given
+ * (`ep.search`); it deliberately does NOT decide relevance by itself — it returns
+ * ranked hits and lets the model interpret them.
+ */
+export function searchEpisodes(db, query, { limit = 10, project = null } = {}) {
+  const expr = encodeQuery(query);
+  if (expr === '') return [];
+  const rows = db.prepare(
+    `SELECT e.episode_id, e.session_id, e.project, e.started_at, e.outcome,
+            e.objective, e.result, bm25(episode_fts) AS score
+       FROM episode_fts
+       JOIN episode e ON e.rowid = episode_fts.rowid
+      WHERE episode_fts MATCH ?
+        AND (? IS NULL OR e.project = ?)
+      ORDER BY score LIMIT ?`,
+  ).all(expr, project, project, limit);
+  return rows;
 }

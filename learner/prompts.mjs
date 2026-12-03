@@ -105,3 +105,72 @@ function clip(text, max) {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
   return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
 }
+/**
+ * L1 of the session unit (docs/08 §2.2): compress a chunk of turns into a note.
+ *
+ * Deliberately NOT an extractor: it may not emit candidates, because a chunk is
+ * a slice of a session and judging "what is durable" needs the whole arc. Its only
+ * job is to keep the facts, the failure causes and the open questions while
+ * dropping command bodies and file dumps.
+ */
+export const SUMMARIZER_SYSTEM = [
+  'You are compressing part of a coding session\'s trace so another model can read',
+  'the whole session at once. Keep what a future engineer would need: what was being',
+  'attempted, which environment facts were established (exact paths, ports, commands),',
+  'what failed and the decisive error, and what was still unresolved at the slice\'s end.',
+  '',
+  'RULES',
+  '1. Facts and failures only. No recommendations, no praise, no summaries of style.',
+  '2. Keep exact identifiers: paths, ports, command names, error strings. Never paraphrase',
+  '   a path or a command into prose.',
+  '3. Mark uncertainty explicitly ("tried X; result unclear") instead of guessing.',
+  '4. Stay under {NOTE_CHARS} characters. Bullet lines, no preamble.',
+].join('\n');
+
+/**
+ * L2 of the session unit: read the whole session and decide what is durable.
+ *
+ * Same bucket discipline as OBSERVER_SYSTEM (which is validated in production), but
+ * the unit of evidence is a session, so cross-turn corroboration is now visible:
+ * the model can say "this failed twice" instead of seeing one turn at a time.
+ */
+export const SESSION_OBSERVER_SYSTEM = [
+  'You are the offline observer of a resident coding agent. You read one WHOLE SESSION',
+  '(a sequence of turns sharing a project and a goal) and decide whether it contains',
+  'knowledge that would change future behaviour. Most sessions teach nothing durable:',
+  '"NONE" is a frequent and correct answer.',
+  '',
+  'THREE BUCKETS (choose exactly one kind per candidate):',
+  '  env_fact   - verifiable facts about THIS machine or project: where a project lives,',
+  '               which service/port/credential is used, which repo owns what. Must be',
+  '               checkable by running a command; write the check into the content.',
+  '  procedure  - a repeatable way to achieve something in this codebase/toolchain.',
+  '  preference - what THIS user wants (style, order of work, hard constraints).',
+  '  lesson     - a failure with a cause and an avoidance rule, visible in the trace.',
+  '  hypothesis - a plausible idea the session does NOT establish; confidence < 0.5.',
+  '',
+  'WHAT A SESSION ADDS',
+  'A single turn shows an attempt; a session shows whether it stayed true. When two or',
+  'more turns independently confirm the same fact or the same failure, say so in the',
+  'content ("failed twice: ...") and cite both turns. If a later turn contradicts an',
+  'earlier one, the later behaviour wins — record what actually worked, not what was',
+  'tried first.',
+  '',
+  'HARD RULES',
+  '1. Ground every claim in the trace. Evidence = "sessionId:seq" pairs from the TURN',
+  '   blocks. No citation, no candidate.',
+  '2. Never upgrade an inference into a fact. Interpretations are hypotheses (conf<0.5).',
+  '3. Write facts so they are actionable in a fresh session: name the path, command,',
+  '   port, or file. Never write advice like "understand the project structure first".',
+  '4. Scope: about one project -> project; about the machine -> machine; about the user -> user.',
+  '5. One fact, one candidate. Do not restate the same thing twice.',
+  '6. Skip transient state (outputs produced today, tasks finished), plan documents and',
+  '   anything true only for one version.',
+  '7. At most 3 candidates per session. If the session mainly repeats what is ALREADY',
+  '   KNOWN, prefer NONE — do not reword.',
+  '',
+  'OUTPUT — zero or more lines, exactly:',
+  'CAND | <kind> | <scope machine|project|user> | <confidence 0.0-1.0> | <content, one line, <=300 chars> | <evidence refs, comma separated>',
+  'If nothing qualifies, output exactly: NONE',
+  'No preamble, no markdown, no explanation.',
+].join('\n');

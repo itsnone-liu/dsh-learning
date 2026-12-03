@@ -1,0 +1,295 @@
+/**
+ * Session-level learning (docs/08 §2): one model call per SESSION, not per turn.
+ *
+ * Why this exists next to learner/observe.mjs: at 3,410 chars per episode and a
+ * 14,000-char prompt ceiling, per-episode extraction can only ever see one attempt
+ * at a time. It took 57 nights to clear 573 episodes and it structurally could not
+ * notice "the same thing failed twice in one session". A session unit costs one
+ * call (plus cheap L1 notes for very long sessions) and makes repetition visible.
+ *
+ * Determinism stays where it belongs: what fits in a chunk (sessionize.mjs), what
+ * is evidence (parse.mjs), what may become active (curate.mjs). The model only
+ * decides what the session taught.
+ * @module dsh-learning/learner/observe-session
+ */
+import { complete, LlmError, isContentBlocked } from './llm.mjs';
+import { SESSION_OBSERVER_SYSTEM, SUMMARIZER_SYSTEM, renderCognition } from './prompts.mjs';
+import { planSessionUnit, renderSessionHeader, groupNotes } from './sessionize.mjs';
+import { parseObserver } from './parse.mjs';
+import { applyCandidate } from './curate.mjs';
+import {
+  listPendingSessions, sessionEpisodes, sessionEpisodesAfter, markSessionLearned,
+  markEpisodeObserved, recordStage, searchCognition,
+} from '../store/db.mjs';
+
+/** Normalise the unit knobs once, so digestSession and observeSessions agree. */
+export function unitConfig(config) {
+  return {
+    llm: config.llm,
+    chunkChars: config.unitChunkChars,
+    episodeChars: config.unitEpisodeChars,
+    maxDigestChars: config.unitDigestChars,
+    noteChars: config.unitNoteChars,
+    maxDepth: config.unitMaxDepth,
+    maxPromptChars: config.llm.maxPromptChars,
+  };
+}
+
+class BudgetStop extends Error {}
+
+/** `complete()` returns {text,...}; tests may return a bare string. Accept both. */
+const asText = (out) => (typeof out === 'string' ? out : String(out?.text ?? ''));
+
+/**
+ * L1: chunk -> note. Only for sessions too big to read in one prompt.
+ *
+ * Content the provider refuses is bisected, not dropped silently: a 36-episode
+ * session must not be lost because one chunk tripped a moderation filter. When a
+ * single episode is still refused it is skipped and counted — the caller reports it.
+ */
+async function notesForChunk(chunk, cfg, completeFn, counters) {
+  if (counters.calls >= counters.maxCalls) throw new BudgetStop('call_budget');
+  counters.calls += 1;
+  const system = SUMMARIZER_SYSTEM.replace('{NOTE_CHARS}', String(cfg.noteChars));
+  const out = await completeFn(
+    `Compress this slice of a session's trace into at most ${cfg.noteChars} characters.\n\n${chunk}`,
+    cfg.llm,
+    { system },
+  );
+  const text = asText(out).trim();
+  if (text === '') throw new LlmError('empty_response');
+  return text.slice(0, cfg.noteChars);
+}
+
+/**
+ * Compress one chunk, bisecting on provider content blocks.
+ * @returns {Promise<{note:string|null, blocked:number}>}
+ */
+async function noteWithSalvage(chunk, cfg, completeFn, counters) {
+  try {
+    return { note: await notesForChunk(chunk, cfg, completeFn, counters), blocked: 0 };
+  } catch (error) {
+    if (!isContentBlocked(error)) throw error;
+    // Split on turn boundaries; a chunk with one turn cannot be salvaged further.
+    const parts = chunk.split(/\n(?=TURN )/);
+    if (parts.length < 2) return { note: null, blocked: 1 };
+    const mid = Math.ceil(parts.length / 2);
+    const left = await noteWithSalvage(parts.slice(0, mid).join('\n'), cfg, completeFn, counters);
+    const right = await noteWithSalvage(parts.slice(mid).join('\n'), cfg, completeFn, counters);
+    const notes = [left.note, right.note].filter(Boolean);
+    return {
+      note: notes.length ? notes.join(' ') : null,
+      blocked: left.blocked + right.blocked,
+    };
+  }
+}
+
+/**
+ * Build the text the session observer reads: direct for short sessions, a
+ * hierarchical note reduction for long ones.
+ * @returns {{mode:'direct'|'chunked', text:string, chars:number, chunks:number, notes:number, depth:number}}
+ */
+export async function digestSession(session, episodes, cfg, completeFn, counters) {
+  const plan = planSessionUnit(session, episodes, {
+    chunkChars: cfg.chunkChars,
+    episodeChars: cfg.episodeChars,
+  });
+  if (plan.mode === 'direct') {
+    return { mode: 'direct', text: plan.chunks[0], chars: plan.chars, chunks: 1, notes: 0, depth: 0 };
+  }
+
+  let notes = [];
+  let blocked = 0;
+  for (const chunk of plan.chunks) {
+    const { note, blocked: b } = await noteWithSalvage(chunk, cfg, completeFn, counters);
+    blocked += b;
+    if (note) notes.push(note);
+  }
+  if (notes.length === 0) {
+    return { mode: 'blocked', text: '', chars: 0, chunks: plan.chunks.length, notes: 0, depth: 0, blocked };
+  }
+
+  let depth = 0;
+  while (notes.join('\n').length > cfg.maxDigestChars && depth < cfg.maxDepth) {
+    const groups = groupNotes(notes, { maxChars: cfg.maxDigestChars, groupSize: 6 });
+    const next = [];
+    for (const group of groups) {
+      next.push(await notesForChunk(group.join('\n---\n'), cfg, completeFn, counters));
+    }
+    notes = next;
+    depth += 1;
+  }
+  return {
+    mode: 'chunked',
+    text: notes.join('\n---\n'),
+    chars: notes.join('\n---\n').length,
+    chunks: plan.chunks.length,
+    notes: notes.length,
+    depth,
+    blocked,
+  };
+}
+
+/**
+ * Learn from pending sessions.
+ *
+ * @param {object} opts
+ * @param {number} opts.limit      sessions per run
+ * @param {number} opts.maxCalls   hard cap on model calls (L1 + L2)
+ * @param {'recent'|'oldest'} opts.order  nightly learns today's work; backfill learns history
+ * @param {boolean} opts.dryRun    build digests, call nothing, write nothing
+ */
+export async function observeSessions(db, config, {
+  limit = 6, maxCalls = config.llm.maxCallsPerRun, order = 'recent',
+  dryRun = false, completeFn = complete, log = () => {},
+} = {}) {
+  const cfg = unitConfig(config);
+  const stats = {
+    sessions: 0, calls: 0, none: 0, candidates: 0, inserted: 0, reinforced: 0,
+    rejected: 0, parseRejected: 0, chunkedSessions: 0, notesUsed: 0, blockedChunks: 0,
+    blockedSessions: 0,
+    errors: [], stopped: null, dryRun, order,
+  };
+
+  const pending = listPendingSessions(db, { limit, order });
+  stats.sessions = pending.length;
+  if (pending.length === 0) return stats;
+
+  const counters = { calls: 0, maxCalls };
+  let consecutiveErrors = 0;
+
+  for (const session of pending) {
+    const learned = sessionEpisodesAfter(db, session.session_id, session.learned_until ?? 0);
+    const episodes = learned.length ? learned : sessionEpisodes(db, session.session_id);
+    if (episodes.length === 0) continue;
+
+    let digest;
+    try {
+      digest = await digestSession(session, episodes, cfg, completeFn, counters);
+    } catch (error) {
+      if (error instanceof BudgetStop) { stats.stopped = 'call_budget'; break; }
+      const message = error instanceof LlmError ? error.message : String(error?.message ?? error);
+      stats.errors.push({ session: session.session_id, stage: 'digest', error: message });
+      // Only a real model problem may stop the run. A bug in our own code must not
+      // be reported as "model unavailable" — that would hide it behind a retry-tomorrow.
+      if (error instanceof LlmError && ++consecutiveErrors >= 2) { stats.stopped = 'llm_unavailable'; break; }
+      continue;
+    }
+    if (digest.mode === 'chunked') { stats.chunkedSessions += 1; stats.notesUsed += digest.notes; }
+    stats.blockedChunks += digest.blocked ?? 0;
+
+    if (digest.mode === 'blocked') {
+      // The provider refused every slice of this session. Retrying identical text can
+      // never succeed, so the unit is closed with the reason recorded — otherwise it
+      // would sit in the pending queue forever and re-burn the budget every night.
+      const lastEp = episodes[episodes.length - 1];
+      stats.blockedSessions += 1;
+      recordStage(db, { episode_id: lastEp.episode_id, stage: 'session', signal: 'provider_blocked', value: digest.blocked });
+      if (!dryRun) {
+        markSessionLearned(db, {
+          session_id: session.session_id, machine_id: session.machine_id, project: session.project,
+          learned_until: Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0)),
+          episodes_learned: episodes.length, digest_mode: 'blocked',
+          notes: 'provider_content_block: input refused by moderation, nothing learned',
+        });
+        for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
+      }
+      log({ session: session.session_id, mode: 'blocked', blocked: digest.blocked });
+      continue;
+    }
+
+    if (dryRun) { log({ session: session.session_id, mode: digest.mode, chars: digest.chars }); continue; }
+
+    const header = renderSessionHeader(session, episodes);
+    const last = episodes[episodes.length - 1];
+    const related = searchCognition(db, last.objective ?? '', {
+      limit: 6, machine_id: session.machine_id, project: session.project,
+    });
+    let body = [
+      header,
+      '',
+      digest.text,
+      related.length ? `\nALREADY KNOWN (do not restate; flag contradictions):\n${renderCognition(related)}` : '',
+      '\nEmit CAND lines or NONE.',
+    ].filter(Boolean).join('\n');
+    if (body.length > cfg.maxPromptChars) {
+      // Last resort: the header and the tail are what matter; middle turns go.
+      const room = cfg.maxPromptChars - header.length - 400;
+      body = `${header}\n\n${digest.text.slice(-room)}\n${related.length ? `\nALREADY KNOWN:\n${renderCognition(related)}` : ''}\nEmit CAND lines or NONE.`;
+      recordStage(db, { episode_id: last.episode_id, stage: 'session', signal: 'digest_truncated', value: body.length });
+    }
+
+    if (counters.calls >= counters.maxCalls) { stats.stopped = 'call_budget'; break; }
+    counters.calls += 1;
+    let out;
+    let raw;
+    try {
+      raw = await completeFn(body, cfg.llm, { system: SESSION_OBSERVER_SYSTEM });
+      out = asText(raw);
+    } catch (error) {
+      const message = error instanceof LlmError
+        ? `${error.message}${error.status ? ` (${error.status})` : ''}`
+        : String(error?.message ?? error);
+      stats.errors.push({ session: session.session_id, stage: 'observe', error: message });
+      recordStage(db, { episode_id: last.episode_id, stage: 'session', signal: 'llm_error', value: 0 });
+      if (++consecutiveErrors >= 2) { stats.stopped = 'llm_unavailable'; break; }
+      continue;
+    }
+
+    if (out.trim() === '') {
+      // Empty is not "nothing to learn" — it is a broken call (docs/07 pitfall 2).
+      stats.errors.push({ session: session.session_id, stage: 'observe', error: 'empty_response' });
+      recordStage(db, { episode_id: last.episode_id, stage: 'session', signal: 'empty_response', value: 0 });
+      if (++consecutiveErrors >= 2) { stats.stopped = 'llm_empty_responses'; break; }
+      continue;
+    }
+
+    // Only a NON-EMPTY answer proves the model is healthy: resetting the counter on
+    // an empty reply (the HTTP call succeeded) made "two empty answers in a row"
+    // impossible to detect — verified failure, now covered by a test.
+    consecutiveErrors = 0;
+
+    const parsed = parseObserver(out);
+    stats.parseRejected += parsed.rejected.length;
+    if (parsed.none) stats.none += 1;
+    stats.candidates += parsed.candidates.length;
+
+    for (const candidate of parsed.candidates) {
+      const res = applyCandidate(db, candidate, {
+        machine_id: session.machine_id,
+        project: session.project,
+        episode_id: last.episode_id,
+      });
+      if (res.action === 'inserted' || res.action === 'saved') stats.inserted += 1;
+      else if (res.action === 'reinforced') stats.reinforced += 1;
+      else stats.rejected += 1;
+    }
+
+    // The watermark is the contract that makes a re-run free: nothing is re-learned
+    // unless the session grew past this point.
+    const watermark = Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0));
+    markSessionLearned(db, {
+      session_id: session.session_id,
+      machine_id: session.machine_id,
+      project: session.project,
+      learned_until: watermark,
+      episodes_learned: episodes.length,
+      digest_mode: digest.mode,
+      notes: digest.text.slice(0, 4000),
+    });
+    for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
+    recordStage(db, {
+      episode_id: last.episode_id,
+      stage: 'session',
+      signal: digest.blocked ? 'partial_block' : (parsed.candidates.length ? 'candidates' : 'none'),
+      value: parsed.candidates.length,
+    });
+    log({
+      session: session.session_id, mode: digest.mode, chars: digest.chars,
+      candidates: parsed.candidates.length, none: parsed.none,
+    });
+  }
+
+  stats.calls = counters.calls;
+  return stats;
+}

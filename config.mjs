@@ -67,6 +67,17 @@ export const config = {
     maxCallsPerRun: int('DSH_LEARNING_LLM_CALLS', 20),
   },
 
+  // ── session units (docs/08 §2) ─────────────────────────────────────────────
+  // A chunk is what one L1 note call reads; a digest is what the session observer
+  // reads. Both are capped so a monstrous session degrades into more notes rather
+  // than a "prompt_too_large" dead end.
+  unitChunkChars: int('DSH_LEARNING_UNIT_CHUNK_CHARS', 6000),
+  unitEpisodeChars: int('DSH_LEARNING_UNIT_EPISODE_CHARS', 1600),
+  unitDigestChars: int('DSH_LEARNING_UNIT_DIGEST_CHARS', 9000),
+  unitNoteChars: int('DSH_LEARNING_UNIT_NOTE_CHARS', 900),
+  unitMaxDepth: int('DSH_LEARNING_UNIT_MAX_DEPTH', 3),
+  sessionUnitsPerRun: int('DSH_LEARNING_UNITS_PER_RUN', 6),
+
   // Capacity governance for cognition rows (mirrors the diagnosis: a store that
   // only grows is worse than no store).
   activeMaxRecords: int('DSH_LEARNING_ACTIVE_MAX', 300),

@@ -46,6 +46,17 @@ export function resolveApiKey(cfg) {
   return { key: '', source: 'none' };
 }
 
+/**
+ * True when the endpoint refused the INPUT (not the request shape): DashScope/百炼
+ * answers 400 with `data_inspection_failed` when its moderation dislikes the text.
+ * Retrying identical text can never succeed, and it is not an auth or quota problem,
+ * so it must not be treated as "model unavailable" (which would stop the night's run).
+ */
+export function isContentBlocked(error) {
+  if (!(error instanceof LlmError) || error.status !== 400) return false;
+  return String(error.body ?? '').includes('data_inspection_failed');
+}
+
 export class LlmError extends Error {
   constructor(message, { status = 0, body = '' } = {}) {
     super(message);

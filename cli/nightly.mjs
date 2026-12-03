@@ -10,9 +10,9 @@
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
-import { openStore } from '../store/db.mjs';
+import { openStore, ensureEpisodeIndex } from '../store/db.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
-import { observeEpisodes } from '../learner/observe.mjs';
+import { observeSessions } from '../learner/observe-session.mjs';
 import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
 import { recall, logShadow } from '../recall/recall.mjs';
 import { memoryHealth } from '../lib/memory-health.mjs';
@@ -86,7 +86,12 @@ for (const ep of recent) {
  */
 const agentMemory = memoryHealth();
 
-const observe = await observeEpisodes(db, config, { limit: 10 });
+// Session units (docs/08 §2): one call per session instead of one per turn. The
+// episode-level observer (learner/observe.mjs) is kept for `--legacy` style single
+// turn debugging, but cron uses this path: it is the only one that can see a
+// session repeat a failure.
+ensureEpisodeIndex(db);
+const observe = await observeSessions(db, config, { limit: config.sessionUnitsPerRun });
 const promotion = reevaluateCandidates(db);
 const capacity = enforceCapacity(db, {
   maxRecords: config.activeMaxRecords,
