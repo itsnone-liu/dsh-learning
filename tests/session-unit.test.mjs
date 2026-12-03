@@ -6,17 +6,17 @@ import { join } from 'node:path';
 import {
   renderEpisodeCompact, packChunks, planSessionUnit, groupNotes, renderSessionHeader,
 } from '../learner/sessionize.mjs';
-import { digestSession, observeSessions, unitConfig } from '../learner/observe-session.mjs';
+import { digestSession, observeSessions, unitConfig, buildUnits } from '../learner/observe-session.mjs';
 import { openStore, upsertEpisode, listPendingSessions, getSessionLearned } from '../store/db.mjs';
 
 // ── fixtures ────────────────────────────────────────────────────────────────────
 
-function episode(n, { attempts = 3, chars = 40, outcome = 'ok', session = 's1' } = {}) {
+function episode(n, { attempts = 3, chars = 40, outcome = 'ok', session = 's1', project = 'proj' } = {}) {
   return {
     episode_id: `${session}#t${n}`,
     session_id: session,
     machine_id: 'm1',
-    project: 'proj',
+    project,
     started_at: 1_700_000_000_000 + n * 60_000,
     ended_at: 1_700_000_000_000 + n * 60_000 + 30_000,
     objective: `objective ${n} `.padEnd(chars, 'x'),
@@ -183,7 +183,8 @@ test('dry run builds digests, calls nothing and writes nothing', async () => {
 
 test('consecutive model failures stop the run instead of burning the budget', async () => {
   const db = store();
-  for (const s of ['sD', 'sE', 'sF']) for (let i = 0; i < 2; i += 1) upsertEpisode(db, episode(i, { session: s }));
+  // Dense (3+ turns) so each session is its own unit — grouping would merge them.
+  for (const s of ['sD', 'sE', 'sF']) for (let i = 0; i < 3; i += 1) upsertEpisode(db, episode(i, { session: s }));
   let calls = 0;
   const stats = await observeSessions(db, cfg(), {
     limit: 5, maxCalls: 10,
@@ -257,4 +258,53 @@ test('a session the provider refuses outright is closed, not retried forever', a
   const learned = getSessionLearned(db, 'sK');
   assert.equal(learned.digest_mode, 'blocked');
   assert.equal(listPendingSessions(db).length, 0, 'the unit must not stay pending');
+});
+
+// ── tiny-session grouping (review: 386 one-turn sessions must not cost 386 calls) ──
+
+test('thin sessions from the same project are grouped into one unit', () => {
+  const db = store();
+  for (let s = 0; s < 12; s += 1) {
+    upsertEpisode(db, episode(0, { session: `tiny${s}` }), );
+  }
+  const units = buildUnits(db, { limit: 10, order: 'oldest', groupTiny: true, tinySize: 5, denseThreshold: 3 });
+  assert.ok(units.length <= 3, `expected grouped units, got ${units.length}`);
+  assert.ok(units.every((u) => u.kind === 'tiny_group'));
+  assert.equal(units.reduce((n, u) => n + u.sessions.length, 0), 12);
+});
+
+test('a grouped unit costs ONE call and closes every session it covers', async () => {
+  const db = store();
+  for (let s = 0; s < 8; s += 1) upsertEpisode(db, episode(0, { session: `t${s}` }));
+  let calls = 0;
+  const stats = await observeSessions(db, cfg(), {
+    limit: 5, tinySize: 8, completeFn: async () => { calls += 1; return 'NONE'; },
+  });
+  assert.equal(calls, 1, 'eight one-turn sessions must cost one call');
+  assert.equal(stats.units, 1);
+  assert.equal(listPendingSessions(db).length, 0);
+  const states = db.prepare('SELECT learn_state, COUNT(*) n FROM sessions_learned GROUP BY learn_state').all();
+  assert.deepEqual(states.map((r) => r.learn_state), ['nothing']);
+});
+
+test('grouping never mixes projects', () => {
+  const db = store();
+  for (let s = 0; s < 4; s += 1) upsertEpisode(db, episode(0, { session: `p1_${s}`, project: 'alpha' }));
+  for (let s = 0; s < 4; s += 1) upsertEpisode(db, episode(0, { session: `p2_${s}`, project: 'beta' }));
+  const units = buildUnits(db, { limit: 10, groupTiny: true, tinySize: 10, denseThreshold: 3 });
+  assert.equal(units.length, 2);
+  for (const u of units) {
+    const projects = new Set(u.sessions.map((s) => s.project));
+    assert.equal(projects.size, 1, `unit mixed projects: ${[...projects]}`);
+  }
+});
+
+test('dense sessions still get their own unit even with grouping on', () => {
+  const db = store();
+  for (let i = 0; i < 6; i += 1) upsertEpisode(db, episode(i, { session: 'dense1' }));
+  for (let s = 0; s < 4; s += 1) upsertEpisode(db, episode(0, { session: `thin${s}` }));
+  const units = buildUnits(db, { limit: 10, groupTiny: true, tinySize: 10, denseThreshold: 3 });
+  const dense = units.filter((u) => u.kind === 'session');
+  assert.equal(dense.length, 1);
+  assert.equal(dense[0].sessions[0].session_id, 'dense1');
 });

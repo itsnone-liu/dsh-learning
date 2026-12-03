@@ -131,6 +131,44 @@ export async function digestSession(session, episodes, cfg, completeFn, counters
 }
 
 /**
+ * Build learning units.
+ *
+ * Dense sessions get their own unit. Sessions too thin to mean anything alone
+ * (1–2 turns, which is most of a real agent's history) are GROUPED: ten one-turn
+ * sessions from the same project can show a recurring way of working, while each
+ * one alone is guaranteed NONE. Grouping keeps the cost proportional to material
+ * instead of to session count (386 units -> ~40).
+ */
+export function buildUnits(db, { limit, order, minEpisodes = 1, groupTiny = true, tinySize = 10, denseThreshold = 3 } = {}) {
+  const pending = listPendingSessions(db, { limit: Math.max(limit * 8, 60), order, minEpisodes });
+  const units = [];
+  const tiny = [];
+  for (const session of pending) {
+    if (session.episodes >= denseThreshold) units.push({ kind: 'session', sessions: [session] });
+    else tiny.push(session);
+  }
+  if (!groupTiny || tiny.length === 0) {
+    for (const s of tiny) units.push({ kind: 'session', sessions: [s] });
+    return units.slice(0, limit);
+  }
+  // Group by (machine, project): knowledge from one project must not be mashed into
+  // another's, and scope resolution downstream depends on it.
+  const buckets = new Map();
+  for (const s of tiny) {
+    const key = `${s.machine_id}|${s.project}`;
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(s);
+  }
+  for (const group of buckets.values()) {
+    for (let i = 0; i < group.length; i += tinySize) {
+      units.push({ kind: 'tiny_group', sessions: group.slice(i, i + tinySize) });
+    }
+  }
+  // Dense units first (they carry the most information per call), then groups.
+  return units.slice(0, limit);
+}
+
+/**
  * Learn from pending sessions.
  *
  * @param {object} opts
@@ -142,6 +180,7 @@ export async function digestSession(session, episodes, cfg, completeFn, counters
 export async function observeSessions(db, config, {
   limit = 6, maxCalls = config.llm.maxCallsPerRun, order = 'recent',
   dryRun = false, completeFn = complete, log = () => {}, minEpisodes = 1,
+  groupTiny = true, groupSize = 10, denseThreshold = 3,
 } = {}) {
   const cfg = unitConfig(config);
   const stats = {
@@ -154,16 +193,23 @@ export async function observeSessions(db, config, {
   // minEpisodes exists because backlog is long-tailed: learning 378 one-turn sessions
   // costs 378 calls and teaches almost nothing, while 12 dense sessions cover the
   // same amount of material. Cost goes where the information is.
-  const pending = listPendingSessions(db, { limit, order, minEpisodes });
-  stats.sessions = pending.length;
-  if (pending.length === 0) return stats;
+  const units = buildUnits(db, {
+    limit, order, minEpisodes, groupTiny, tinySize: groupSize, denseThreshold,
+  });
+  stats.sessions = units.reduce((n, u) => n + u.sessions.length, 0);
+  stats.units = units.length;
+  if (units.length === 0) return stats;
 
   const counters = { calls: 0, maxCalls };
   let consecutiveErrors = 0;
 
-  for (const session of pending) {
-    const learned = sessionEpisodesAfter(db, session.session_id, session.learned_until ?? 0);
-    const episodes = learned.length ? learned : sessionEpisodes(db, session.session_id);
+  for (const unit of units) {
+    const session = unit.sessions[0];
+    // Episodes for the whole unit, in time order across its sessions.
+    const episodes = unit.sessions.flatMap((s) => {
+      const learned = sessionEpisodesAfter(db, s.session_id, s.learned_until ?? 0);
+      return learned.length ? learned : sessionEpisodes(db, s.session_id);
+    }).sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
     if (episodes.length === 0) continue;
 
     let digest;
@@ -203,7 +249,13 @@ export async function observeSessions(db, config, {
 
     if (dryRun) { log({ session: session.session_id, mode: digest.mode, chars: digest.chars }); continue; }
 
-    const header = renderSessionHeader(session, episodes);
+    const header = unit.sessions.length === 1
+      ? renderSessionHeader(session, episodes)
+      : [
+        `SESSION GROUP of ${unit.sessions.length} short sessions (same project, ${session.project})`,
+        ...unit.sessions.map((s) => `  ${s.session_id} (${s.episodes} turns)`),
+        `turns=${episodes.length} — treat these as repeated glimpses of the same working habits`,
+      ].join('\n');
     const last = episodes[episodes.length - 1];
     const related = searchCognition(db, last.objective ?? '', {
       limit: 6, machine_id: session.machine_id, project: session.project,
@@ -294,16 +346,19 @@ export async function observeSessions(db, config, {
     const learnState = (parsed.candidates.length > 0
       ? 'understood'
       : (digest.blocked ?? 0) > 0 ? 'partial' : 'nothing');
-    markSessionLearned(db, {
-      session_id: session.session_id,
-      machine_id: session.machine_id,
-      project: session.project,
-      learned_until: watermark,
-      episodes_learned: episodes.length,
-      digest_mode: digest.mode,
-      learn_state: learnState,
-      notes: digest.text.slice(0, 4000),
-    });
+    for (const s of unit.sessions) {
+      const own = episodes.filter((e) => e.session_id === s.session_id);
+      markSessionLearned(db, {
+        session_id: s.session_id,
+        machine_id: s.machine_id,
+        project: s.project,
+        learned_until: own.length ? Math.max(...own.map((e) => e.ended_at ?? e.started_at ?? 0)) : 0,
+        episodes_learned: own.length,
+        digest_mode: digest.mode,
+        learn_state: learnState,
+        notes: (unit.sessions.length > 1 ? `grouped: ${unit.sessions.length} sessions; ` : '') + digest.text.slice(0, 3800),
+      });
+    }
     for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
     recordStage(db, {
       episode_id: last.episode_id,

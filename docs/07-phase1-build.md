@@ -394,3 +394,60 @@ open_sample:stock-selector-v2  open_sample:stock-selector-v2
 另外发现：芒种的部分会话（AI-Teaching-Assistant）会触发内容审核（`data_inspection_failed`），
 而 observe 路径原先只把它当普通错误 → 该 session 每晚重试、永远烧预算。
 现在 L2 调用被拒时同样以 `learn_state='blocked'` 关闭并记 `provider_blocked`。
+
+---
+
+## 11. 2026-12-03f · 碎会话分组（C 方案）与"独立记忆"的实测
+
+### 11.1 一个单位装十个碎会话
+
+`buildUnits()` 把学习单位分成两类：
+
+- **稠密会话**（≥3 turn）：各自成单位，和以前一样；
+- **碎会话**（1–2 turn）：按 `(machine, project)` 分桶，**10 个一单位**，一次调用看十段经历。
+
+组内提示词明确告知"这是同一项目里 10 段短会话，把它们当作同一个人工作习惯的多次瞥见"，
+所以模型看到的不是十个孤立的 NONE，而是一个可归纳的样本。
+
+实测（真实积压 386 个待学 session）：
+
+```
+单位    47（39 个碎会话组 + 8 个稠密会话）
+调用    145 次（原方案 386 次）
+用时    5 分 28 秒
+产出    43 条新认知 / 31 个 NONE / 0 拦截 / 队列清零
+```
+
+### 11.2 当前库状态
+
+```
+认知     88 条（active 28 / candidate 60）
+kinds    env_fact 30 · procedure 29 · lesson 21 · preference 6 · insight 2
+学习单位 436（learn_state：understood 147 / nothing 288 / blocked 1）
+```
+
+### 11.3 "每个 agent 独立记忆"的结构性验证
+
+用户 2026-12-03 明确：这轮主要是测试，理论上每个 agent 应有独立记忆，共享以后再考虑。
+实测隔离是**结构性成立**的（不是靠约定）：
+
+| 归属 | 条数 |
+|---|---|
+| `mangzhong@desktop-n0hhqn3` + project | 44 |
+| `RainYun-c438TDGn@…` + project | 36 |
+| `mangzhong` + machine（主机级事实） | 2 |
+| `RainYun` + machine | 3 |
+| user（跨机器通用） | 3 |
+
+排序/去重/召回三处都带 machine 维度：`scopeVisible()` 对 machine/project 作用域强制匹配
+`machine_id`，所以芒种学的路径**不会被本机当成自己的环境**。跨 agent 共享目前是 0，
+不是因为没做，而是因为**默认就不共享**——这正是用户要的形态。
+
+### 11.4 一般性经验（Q2）仍然是 0，原因变了
+
+之前是"材料不够"（90% 来自一个项目），现在是"**材料够了但还没有跨项目证据**"：
+88 条认知里，证据横跨两个项目的仍然是 **0** 条。
+
+这不是 bug：碎会话分组是按 `(machine, project)` 分桶的（有意的，防止把两个项目的知识搅在一起），
+所以分组本身不会产生跨项目证据。要产生它，需要的是一种**新的单位**——"同一台机器上同一种工作方法在两个项目里的出现"，
+即跨项目的主题聚类（topic unit），而不是会话单位。这是下一步的真问题，不是调参能解决的。
