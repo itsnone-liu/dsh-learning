@@ -1,0 +1,20 @@
+{
+  "name": "dsh-learning",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Low-frequency offline learning for DSH: collect real work traces, extract durable experience, recall it in shadow mode.",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "dsh-learning": "./bin/dsh-learning"
+  },
+  "scripts": {
+    "collect": "node cli/collect.mjs",
+    "observe": "node cli/observe.mjs",
+    "report": "node cli/report.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "status": "node cli/report.mjs"
+  }
+}

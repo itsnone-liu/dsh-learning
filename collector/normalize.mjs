@@ -1,0 +1,254 @@
+/**
+ * Turn-level normalisation: raw session events -> one episode per turn.
+ *
+ * WHY PER TURN (not per session): a session is a container, not a unit of work.
+ * The same session alternates between unrelated asks; a session-level "objective"
+ * is fiction by the third turn. A turn has one request, one attempt chain, one
+ * end state — that is what can be compared against another turn.
+ *
+ * WHY THE EPISODE IS A DIGEST: the raw log for one turn can be megabytes (tool
+ * results dominate at ~56%). We keep the SHAPE (what was tried, what came back at
+ * the edges, whether it failed, which cwd) and point back with evidence_refs.
+ * The original log stays the source of truth; nothing here paraphrases it.
+ * @module dsh-learning/collector/normalize
+ */
+import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
+import { redact } from '../lib/redact.mjs';
+
+const OUTCOME_FAIL = 'failed';
+const OUTCOME_OK = 'ok';
+const OUTCOME_UNKNOWN = 'unknown';
+
+function clip(text, max) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** Text of a user/message or assistant/message, ignoring tool-result wrappers. */
+function messageText(data) {
+  const blocks = data?.message?.content ?? data?.content ?? [];
+  const parts = [];
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text);
+  }
+  return parts.join('\n');
+}
+
+/** Text of a tool/result, digging through the nested tool-result block. */
+function toolResultText(data) {
+  const blocks = data?.message?.content ?? [];
+  const parts = [];
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'tool-result') {
+      for (const inner of b.content ?? []) {
+        if (inner?.type === 'text' && typeof inner.text === 'string') parts.push(inner.text);
+      }
+    } else if (b.type === 'text' && typeof b.text === 'string') {
+      parts.push(b.text);
+    }
+  }
+  return parts.join('\n');
+}
+
+function isRealUserMessage(data) {
+  return (data?.source?.kind ?? '') === 'user';
+}
+
+/** Stable digest of a tool call, used to spot repeated identical attempts. */
+export function attemptFingerprint(name, argsText) {
+  const norm = String(argsText ?? '').replace(/\s+/g, ' ').trim();
+  return `${name}:${createHash('sha1').update(norm).digest('hex').slice(0, 12)}`;
+}
+
+/**
+ * @param {object[]} events parsed session log events (ordered)
+ * @param {object} ctx { sessionId, machineId, project, rawBytes }
+ * @returns {object[]} episodes
+ */
+export function normalizeSession(events, ctx, limits) {
+  const turns = new Map();
+  const order = [];
+  let currentTurn = 0;
+
+  for (const ev of events) {
+    const type = ev?.type;
+    const data = ev?.data ?? {};
+    if (typeof data.turn === 'number') currentTurn = data.turn;
+    if (type === 'turn/start') {
+      currentTurn = data.turn ?? currentTurn + 1;
+    }
+    if (type === 'session' || type === 'session/end-seed') continue;
+
+    let bucket = turns.get(currentTurn);
+    if (!bucket) {
+      bucket = {
+        turn: currentTurn,
+        started_at: ev?.time ?? 0,
+        ended_at: null,
+        requests: [],
+        attempts: [],
+        evidence: [],
+        errors: [],
+        cwds: [],
+        turnEnd: null,
+        assistantTexts: [],
+      };
+      turns.set(currentTurn, bucket);
+      order.push(bucket);
+    }
+    bucket.ended_at = ev?.time ?? bucket.ended_at;
+    if (ev?.seq !== undefined && bucket.evidence.length < 40) bucket.evidence.push(ev.seq);
+
+    switch (type) {
+      case 'user/message':
+        if (isRealUserMessage(data)) {
+          const text = messageText(data);
+          if (text) bucket.requests.push(text);
+        }
+        break;
+      case 'tool/call': {
+        const args = String(data.arguments ?? '');
+        const digest = attemptFingerprint(data.name ?? '?', args);
+        const paths = [...args.matchAll(/(\/[\w./@+-]{3,})/g)].map((m) => m[1]).slice(0, 4);
+        bucket.attempts.push({
+          seq: ev?.seq,
+          callId: data.callId ?? null,
+          name: data.name ?? '?',
+          digest,
+          args: clip(args, limits.argDigestChars),
+          paths,
+        });
+        break;
+      }
+      case 'tool/result': {
+        const text = toolResultText(data);
+        const isError = data?.message?.isError === true
+          || (data?.message?.content ?? []).some((b) => b?.isError === true);
+        const cwd = data?.meta?.cwd;
+        if (cwd && !bucket.cwds.includes(cwd)) bucket.cwds.push(cwd);
+        // Attach outcome to the matching attempt by callId when possible.
+        const callId = data?.message?.source?.callId ?? data?.message?.toolCallId;
+        const attempt = callId
+          ? [...bucket.attempts].reverse().find((a) => a.callId === callId) ?? null
+          : null;
+        const record = {
+          seq: ev?.seq,
+          callId,
+          isError,
+          head: clip(text, limits.outputHeadChars),
+          tail: text.length > limits.outputHeadChars + limits.outputTailChars
+            ? clip(text.slice(-limits.outputTailChars), limits.outputTailChars)
+            : '',
+          chars: text.length,
+        };
+        if (attempt) {
+          attempt.isError = isError;
+          attempt.outputHead = record.head;
+        } else if (!callId) {
+          // Degenerate log without callIds: keep the result as its own attempt so
+          // a failure is never silently dropped, but mark it as unattributed.
+          bucket.attempts.push({
+            seq: ev?.seq, callId: null, name: 'unattributed', digest: 'unattributed',
+            args: '', paths: [], isError, outputHead: record.head,
+          });
+        }
+        if (isError) bucket.errors.push({ seq: ev?.seq, head: record.head });
+        break;
+      }
+      case 'agent/error':
+        bucket.errors.push({ seq: ev?.seq, head: clip(String(data?.error?.message ?? data?.error ?? ''), limits.outputHeadChars) });
+        break;
+      case 'working-directory/change':
+        if (data.cwd && !bucket.cwds.includes(data.cwd)) bucket.cwds.push(data.cwd);
+        break;
+      case 'assistant/message': {
+        const text = messageText(data);
+        if (text) bucket.assistantTexts.push(text);
+        break;
+      }
+      case 'turn/end':
+        bucket.turnEnd = data?.reason ?? null;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const episodes = [];
+  for (const bucket of order) {
+    const objective = bucket.requests.join(' ⏎ ');
+    if (!objective && bucket.attempts.length === 0) continue; // nothing happened
+    episodes.push(buildEpisode(bucket, ctx, limits, objective));
+  }
+  return episodes;
+}
+
+function buildEpisode(bucket, ctx, limits, objective) {
+  const attempts = bucket.attempts.slice(0, limits.maxAttemptsPerEpisode);
+  const failedAttempts = attempts.filter((a) => a.isError === true);
+  const reason = bucket.turnEnd?.kind ?? '';
+
+  let outcome = OUTCOME_UNKNOWN;
+  if (reason === 'completed' || reason === 'stop') outcome = failedAttempts.length > 0 ? OUTCOME_FAIL : OUTCOME_OK;
+  else if (reason === 'error' || reason === 'aborted') outcome = OUTCOME_FAIL;
+  else if (failedAttempts.length > 0) outcome = OUTCOME_UNKNOWN;
+
+  const lastAssistant = bucket.assistantTexts.at(-1) ?? '';
+  const result = clip(lastAssistant, limits.resultChars)
+    || clip(attempts.at(-1)?.outputHead ?? '', limits.resultChars);
+
+  const evidence = [...new Set(bucket.evidence)].slice(0, limits.maxEvidenceRefs);
+  const attemptBlob = attempts.map((a) => ({
+    seq: a.seq,
+    name: a.name,
+    digest: a.digest,
+    args: a.args,
+    paths: a.paths,
+    isError: a.isError === true,
+  }));
+
+  const signal = describeSignal(bucket, attempts);
+
+  const safe = redact(JSON.stringify({ objective, attemptBlob, result, signal }));
+  const parsed = JSON.parse(safe.text);
+
+  return {
+    episode_id: `${ctx.sessionId}#t${bucket.turn}`,
+    session_id: ctx.sessionId,
+    machine_id: ctx.machineId,
+    project: ctx.project,
+    started_at: bucket.started_at,
+    ended_at: bucket.ended_at,
+    objective: parsed.objective,
+    attempts: JSON.stringify(parsed.attemptBlob),
+    result: parsed.result,
+    outcome,
+    evidence_refs: JSON.stringify(evidence.map((seq) => ({ session_id: ctx.sessionId, seq }))),
+    raw_bytes: ctx.rawBytes,
+    signal: parsed.signal,
+    redaction_hits: safe.hits,
+  };
+}
+
+/**
+ * Cheap deterministic flags. These are HINTS for the observer prompt, never
+ * conclusions: "3 failed globs then a find that worked" is a fact about the turn;
+ * "the agent assumed the wrong cwd" is an inference the model must justify.
+ */
+function describeSignal(bucket, attempts) {
+  const flags = [];
+  const fails = attempts.filter((a) => a.isError === true);
+  if (fails.length >= 2) flags.push(`multi_fail(${fails.length})`);
+  const digests = attempts.map((a) => a.digest);
+  const repeated = digests.filter((d, i) => digests.indexOf(d) !== i);
+  if (repeated.length) flags.push(`repeat_identical_call(${new Set(repeated).size})`);
+  const searches = attempts.filter((a) => ['glob', 'grep', 'bash'].includes(a.name));
+  if (searches.length >= 5) flags.push(`exploration_heavy(${searches.length})`);
+  if (bucket.cwds.length > 1) flags.push(`cwd_changed(${bucket.cwds.length})`);
+  if (bucket.errors.length) flags.push(`errors(${bucket.errors.length})`);
+  if (bucket.turnEnd?.kind && bucket.turnEnd.kind !== 'completed') flags.push(`turn_end:${bucket.turnEnd.kind}`);
+  return flags.join(' ');
+}

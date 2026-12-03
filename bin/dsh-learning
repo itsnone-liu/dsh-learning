@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# dsh-learning — cron entry point.
+#
+# Contract:
+#   - single instance (flock); a second start exits 0 immediately
+#   - never blocks the agent: worst case it waits for the lock, then exits
+#   - honest exit codes: 0 quiet/ok, 2 model unavailable, 1 hard failure
+#
+# Cron (04:40, avoiding the 04:17 archive job and the 21:00 market jobs):
+#   40 4 * * * /root/dsh-ws/dsh-learning/bin/dsh-learning nightly >> /root/.dsh-learning/cron.log 2>&1
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HOME_DIR="${DSH_LEARNING_HOME:-$HOME/.dsh-learning}"
+mkdir -p "$HOME_DIR"
+
+MODE="${1:-nightly}"
+shift || true
+
+# 1) Validate mode and handle the node-free commands first: pause/resume must keep
+#    working even when node cannot be found.
+case "$MODE" in
+  nightly|collect|observe|report|status) ;;
+  pause)  touch "$HOME_DIR/PAUSE"; echo "paused: $HOME_DIR/PAUSE"; exit 0 ;;
+  resume) rm -f "$HOME_DIR/PAUSE"; echo "resumed"; exit 0 ;;
+  *) echo "usage: dsh-learning {nightly|collect|observe|report|status|pause|resume}" >&2; exit 64 ;;
+esac
+
+# 2) cron runs with a minimal PATH: node lives under nvm here. Resolve it explicitly
+#    instead of trusting the environment (verified failure: "exec: node: not found").
+#    NOTE: this block must run BEFORE any exec of $NODE_BIN — with `set -u`, using it
+#    earlier aborts the script with "NODE_BIN: unbound variable" (real bug: `status`
+#    died this way on 2026-12-03).
+NODE_BIN="${DSH_LEARNING_NODE:-}"
+if [ -z "$NODE_BIN" ]; then
+  for cand in "$HOME/.nvm/versions/node/"*/bin/node /usr/local/bin/node /usr/bin/node; do
+    if [ -x "$cand" ]; then NODE_BIN="$cand"; break; fi
+  done
+fi
+if [ -z "$NODE_BIN" ]; then
+  echo "dsh-learning: node not found (set DSH_LEARNING_NODE)" >&2
+  exit 1
+fi
+
+# 3) status is read-only and takes no lock, so it still answers while a run is going.
+if [ "$MODE" = status ]; then
+  exec "$NODE_BIN" "$HERE/cli/report.mjs" "$@"
+fi
+
+exec 9>"$HOME_DIR/run.lock"
+if ! flock -n 9; then
+  echo "another run holds $HOME_DIR/run.lock — skipping"
+  exit 0
+fi
+
+exec "$NODE_BIN" "$HERE/cli/$MODE.mjs" "$@"

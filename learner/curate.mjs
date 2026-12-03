@@ -1,0 +1,262 @@
+/**
+ * Curator: the deterministic gate between "a model suggested something" and
+ * "the agent may rely on it".
+ *
+ * Every rule here is falsifiable and testable without a model:
+ *   - a candidate with no evidence is refused;
+ *   - a candidate of kind `hypothesis` is NEVER promoted, whatever its confidence;
+ *   - env_fact needs a *verified* check before it becomes active (a later episode
+ *     where the same path/command succeeded), because a hallucinated path is worse
+ *     than no memory at all;
+ *   - near-duplicates reinforce instead of piling up (the diagnosis: 363/400 rows,
+ *     241% over the char budget, and a write path that had to start refusing);
+ *   - the active set has a hard record + char ceiling, so learning cannot make the
+ *     store unusable over months.
+ * @module dsh-learning/learner/curate
+ */
+import { createHash } from 'node:crypto';
+import {
+  findNearDuplicate,
+  insertCognition,
+  recordStage,
+} from '../store/db.mjs';
+
+export function cognitionId({ kind, scope, machine_id = '', project = '', content }) {
+  const h = createHash('sha1')
+    .update(`${kind}|${scope}|${machine_id}|${project}|${content.replace(/\s+/g, ' ').trim()}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `cog_${h}`;
+}
+
+/**
+ * Decide the initial status for a candidate.
+ * @returns {{status: 'candidate'|'active', reason: string}}
+ */
+export function initialStatus(candidate, { verifiedEvidence = 0, distinctSessions = 1 } = {}) {
+  if (!candidate.evidence?.length) return { status: 'candidate', reason: 'no_evidence' };
+  if (candidate.kind === 'hypothesis') return { status: 'candidate', reason: 'hypothesis_never_auto' };
+  if (candidate.confidence < 0.5) return { status: 'candidate', reason: 'low_confidence' };
+  if (candidate.kind === 'env_fact') {
+    return verifiedEvidence > 0
+      ? { status: 'active', reason: 'env_fact_verified_later' }
+      : { status: 'candidate', reason: 'env_fact_unverified' };
+  }
+  if (candidate.kind === 'procedure') {
+    // A procedure needs corroboration: either two independent sessions, or a later
+    // episode where the same route succeeded. One confident narrative is not enough
+    // — that is exactly how "advice that sounds right" enters a memory store.
+    return (candidate.confidence >= 0.75 && (distinctSessions >= 2 || verifiedEvidence > 0))
+      ? { status: 'active', reason: 'procedure_corroborated' }
+      : { status: 'candidate', reason: 'procedure_needs_corroboration' };
+  }
+  if (candidate.kind === 'preference' && candidate.confidence >= 0.7) {
+    return { status: 'active', reason: 'preference_confident' };
+  }
+  if (candidate.kind === 'lesson' && candidate.confidence >= 0.8) {
+    return { status: 'active', reason: 'lesson_confident' };
+  }
+  return { status: 'candidate', reason: 'below_threshold' };
+}
+
+/**
+ * Does a LATER episode independently confirm the fact's key token?
+ *
+ * The `after` bound is not decoration: without it the candidate's own source
+ * episode matches, so every env_fact self-verifies and the "verified before
+ * active" rule becomes a no-op. Verified by test `env_fact does not verify
+ * against its own episode`.
+ */
+export function verifiedByLaterEpisode(db, candidate, { machine_id, project, after = 0, excludeEpisode = null }) {
+  const probe = extractProbe(candidate.content);
+  if (!probe) return 0;
+  const rows = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM episode
+        WHERE machine_id = ? AND (project = ? OR ? = '')
+          AND outcome = 'ok'
+          AND started_at > ?
+          AND (? IS NULL OR episode_id <> ?)
+          AND (attempts LIKE ? OR result LIKE ?)`,
+    )
+    .get(machine_id, project ?? '', project ?? '', after, excludeEpisode, excludeEpisode,
+      `%${probe}%`, `%${probe}%`);
+  return rows?.n ?? 0;
+}
+
+/**
+ * The probe is the most concrete token in the content: a path, a port, a repo id.
+ * Facts without one are not verifiable, so they cannot reach `active`.
+ */
+export function extractProbe(content) {
+  const text = String(content ?? '');
+  const pathMatch = text.match(/(\/[\w./@+-]{3,})/);
+  if (pathMatch) return pathMatch[1];
+  const portMatch = text.match(/\bport\s*(\d{2,5})\b/i) ?? text.match(/:(\d{2,5})\b/);
+  if (portMatch) return portMatch[1];
+  const repoMatch = text.match(/\b([\w-]+\/[\w.-]{2,})\b/);
+  if (repoMatch) return repoMatch[1];
+  return '';
+}
+
+/**
+ * Persist one accepted candidate, applying dedupe / reinforce / promotion.
+ * @returns {{action:'inserted'|'reinforced'|'rejected', id?:string, status?:string, reason?:string}}
+ */
+export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {}) {
+  const { machine_id, project } = ctx;
+  if (!candidate.evidence?.length) {
+    recordStage(db, { stage: 'rejected', signal: 'no_evidence' });
+    return { action: 'rejected', reason: 'no_evidence' };
+  }
+  const dup = findNearDuplicate(db, candidate.content, {
+    scope: candidate.scope,
+    machine_id,
+    project,
+    threshold: mergeThreshold,
+  });
+  if (dup) {
+    db.prepare(
+      `UPDATE cognition SET confidence = MIN(1.0, ROUND(confidence + 0.05, 2)), revision = revision + 1,
+         updated_at = ? WHERE id = ?`,
+    ).run(Date.now(), dup.id);
+    recordStage(db, { cognition_id: dup.id, stage: 'saved', signal: 'reinforced', value: dup.sim });
+    return { action: 'reinforced', id: dup.id, reason: 'near_duplicate' };
+  }
+
+  const sourceEpisode = ctx.episode_id
+    ? db.prepare('SELECT started_at, ended_at FROM episode WHERE episode_id = ?').get(ctx.episode_id)
+    : null;
+  const verifiedEvidence = (candidate.kind === 'env_fact' || candidate.kind === 'procedure')
+    ? verifiedByLaterEpisode(db, candidate, {
+      machine_id, project,
+      after: sourceEpisode?.ended_at ?? sourceEpisode?.started_at ?? 0,
+      excludeEpisode: ctx.episode_id ?? null,
+    })
+    : 0;
+  const distinctSessions = new Set((candidate.evidence ?? []).map((r) => String(r).split(':')[0])).size;
+  const decision = initialStatus(candidate, { verifiedEvidence, distinctSessions });
+
+  const id = cognitionId({
+    kind: candidate.kind,
+    scope: candidate.scope,
+    machine_id: candidate.scope === 'user' ? '' : machine_id,
+    project: candidate.scope === 'project' ? project ?? '' : '',
+    content: candidate.content,
+  });
+  const exists = db.prepare('SELECT id FROM cognition WHERE id = ?').get(id);
+  if (exists) {
+    recordStage(db, { cognition_id: id, stage: 'saved', signal: 'exact_duplicate' });
+    return { action: 'reinforced', id, reason: 'exact_duplicate' };
+  }
+
+  insertCognition(db, {
+    id,
+    kind: candidate.kind,
+    scope: candidate.scope,
+    machine_id: candidate.scope === 'user' ? null : machine_id,
+    project: candidate.scope === 'project' ? project ?? null : null,
+    content: candidate.content,
+    evidence_refs: JSON.stringify(candidate.evidence),
+    status: decision.status,
+    confidence: candidate.confidence,
+  });
+  recordStage(db, {
+    episode_id: ctx.episode_id ?? null,
+    cognition_id: id,
+    stage: 'saved',
+    signal: decision.reason,
+    value: candidate.confidence,
+  });
+  return { action: 'inserted', id, status: decision.status, reason: decision.reason };
+}
+
+/**
+ * Re-evaluate stored candidates against LATER episodes.
+ *
+ * Without this pass a fact discovered last night would stay a candidate forever:
+ * the gate runs at insert time, and at insert time the confirming episode has not
+ * happened yet. Promotion must therefore be a periodic, deterministic re-check —
+ * never a second model opinion (that would just re-ask the same question).
+ *
+ * @returns {{promoted:number, checked:number, details:object[]}}
+ */
+export function reevaluateCandidates(db, { limit = 100 } = {}) {
+  const rows = db
+    .prepare("SELECT * FROM cognition WHERE status = 'candidate' ORDER BY created_at ASC LIMIT ?")
+    .all(limit);
+  const details = [];
+  let promoted = 0;
+  for (const row of rows) {
+    let evidence = [];
+    try { evidence = JSON.parse(row.evidence_refs ?? '[]'); } catch { evidence = []; }
+    const sourceEpisode = evidence.length
+      ? db.prepare('SELECT * FROM episode WHERE episode_id = ?').get(String(evidence[0]).replace(/:\d+$/, ''))
+      : null;
+    const after = sourceEpisode?.ended_at ?? sourceEpisode?.started_at ?? 0;
+    const verified = verifiedByLaterEpisode(db, { content: row.content }, {
+      machine_id: row.machine_id,
+      project: row.project,
+      after,
+      excludeEpisode: sourceEpisode?.episode_id ?? null,
+    });
+    const distinctSessions = new Set(evidence.map((r) => String(r).split(':')[0])).size;
+    const decision = initialStatus(
+      { kind: row.kind, scope: row.scope, confidence: row.confidence, evidence },
+      { verifiedEvidence: verified, distinctSessions },
+    );
+    if (decision.status === 'active') {
+      db.prepare("UPDATE cognition SET status='active', confidence=MIN(1.0, confidence + 0.05), updated_at=? WHERE id=?")
+        .run(Date.now(), row.id);
+      recordStage(db, { cognition_id: row.id, stage: 'improved', signal: decision.reason, value: verified });
+      promoted += 1;
+      details.push({ id: row.id, reason: decision.reason, verified });
+    }
+  }
+  return { promoted, checked: rows.length, details };
+}
+
+/**
+ * Capacity governance. Active rows are capped by count AND chars; the lowest value
+ * rows are retired (never deleted) so the decision stays auditable and reversible.
+ * Order of sacrifice: idle first, then low confidence, then oldest.
+ */
+export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30 }) {
+  const now = Date.now();
+  const idleCutoff = now - retireIdleDays * 86_400_000;
+  let retired = 0;
+
+  const idle = db
+    .prepare(
+      `SELECT id FROM cognition WHERE status = 'active'
+        AND COALESCE(last_recalled_at, updated_at) < ? AND confidence < 0.8`,
+    )
+    .all(idleCutoff);
+  for (const row of idle) {
+    db.prepare("UPDATE cognition SET status='retired', retired_reason='idle', updated_at=? WHERE id=?")
+      .run(now, row.id);
+    retired += 1;
+  }
+
+  const stats = db
+    .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content)),0) AS chars FROM cognition WHERE status='active'")
+    .get();
+  let { n, chars } = stats;
+  if (n <= maxRecords && chars <= maxChars) return { retired, overBy: 0 };
+
+  const victims = db
+    .prepare(
+      `SELECT id, LENGTH(content) AS chars FROM cognition WHERE status='active'
+        ORDER BY confidence ASC, COALESCE(last_recalled_at, 0) ASC, created_at ASC`,
+    )
+    .all();
+  for (const v of victims) {
+    if (n <= maxRecords && chars <= maxChars) break;
+    db.prepare("UPDATE cognition SET status='retired', retired_reason='capacity', updated_at=? WHERE id=?")
+      .run(now, v.id);
+    n -= 1;
+    chars -= v.chars;
+    retired += 1;
+  }
+  return { retired, overBy: Math.max(0, chars - maxChars) };
+}

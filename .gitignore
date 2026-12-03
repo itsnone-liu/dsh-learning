@@ -1,0 +1,12 @@
+# Runtime data lives OUTSIDE the repo (~/.dsh-learning) by design — never commit it.
+learning.db
+learning.db-journal
+learning.db-wal
+learning.db-shm
+PAUSE
+run.lock
+*.log
+
+node_modules/
+.env
+.DS_Store

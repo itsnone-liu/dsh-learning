@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+/**
+ * Nightly entry point: collect -> observe (bounded) -> report.
+ *
+ * Runs under `flock -n` from cron (see bin/dsh-learning). It is intentionally a
+ * plain script and NOT a DSH plugin: no timers inside a plugin, no extra resident
+ * process, and a crash here can never take the Feishu bridge down.
+ *
+ * Exit codes: 0 ok / quiet, 2 model unavailable (retry tomorrow), 1 hard failure.
+ */
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { config, isPaused } from '../config.mjs';
+import { openStore } from '../store/db.mjs';
+import { runCollect, machineId } from '../collector/collect.mjs';
+import { observeEpisodes } from '../learner/observe.mjs';
+import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
+import { recall, logShadow } from '../recall/recall.mjs';
+import { memoryHealth } from '../lib/memory-health.mjs';
+import { existsSync } from 'node:fs';
+
+const started = Date.now();
+
+function log(record) {
+  mkdirSync(config.home, { recursive: true });
+  appendFileSync(config.logFile, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
+}
+
+if (isPaused()) {
+  log({ event: 'paused' });
+  console.log(JSON.stringify({ paused: true }));
+  process.exit(0);
+}
+
+const db = openStore(config.dbPath);
+const roots = [config.sessionsRoot, config.archiveRoot].filter((r) => r && existsSync(r));
+if (roots.length === 0) {
+  log({ event: 'error', error: 'no_session_roots' });
+  process.exit(1);
+}
+
+const limits = {
+  objectiveChars: config.objectiveChars,
+  resultChars: config.resultChars,
+  argDigestChars: config.argDigestChars,
+  outputHeadChars: config.outputHeadChars,
+  outputTailChars: config.outputTailChars,
+  maxAttemptsPerEpisode: config.maxAttemptsPerEpisode,
+  maxEvidenceRefs: config.maxEvidenceRefs,
+};
+
+const collect = runCollect(db, {
+  roots,
+  limits,
+  maxSessions: config.maxSessionsPerRun,
+  maxBytes: config.maxRawBytesPerRun,
+  machine: machineId(),
+});
+
+/**
+ * Shadow recall: for each episode collected in THIS run, ask "what would we have
+ * injected at the start of this turn?" and record it. Nothing reaches the agent.
+ * This is the only honest way to later compare "would have been useful" against
+ * "what the agent actually did" (design §9, stage `recalled`).
+ */
+const shadowBudget = Number(process.env.DSH_LEARNING_SHADOW_PER_RUN || 20);
+const recent = db
+  .prepare('SELECT episode_id, objective, machine_id, project FROM episode WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?')
+  .all(Date.now() - 86_400_000, shadowBudget);
+let shadowLogged = 0;
+for (const ep of recent) {
+  const out = recall(db, {
+    query: ep.objective ?? '',
+    machine_id: ep.machine_id,
+    project: ep.project,
+    limit: config.recallTokens,
+    maxChars: config.recallMaxChars,
+  });
+  logShadow(db, { query: ep.objective ?? '', picked: out.picked, chars: out.chars });
+  if (out.picked.length) shadowLogged += 1;
+}
+
+/**
+ * The agent's OWN memory store is a dependency of this whole project: if it is
+ * congested, everything learned here cannot be written where the working agent
+ * will look. Probe it read-only and surface the problem in the same log line.
+ */
+const agentMemory = memoryHealth();
+
+const observe = await observeEpisodes(db, config, { limit: 10 });
+const promotion = reevaluateCandidates(db);
+const capacity = enforceCapacity(db, {
+  maxRecords: config.activeMaxRecords,
+  maxChars: config.activeMaxChars,
+  retireIdleDays: config.retireIdleDays,
+});
+
+const summary = {
+  event: 'nightly',
+  promotion,
+  ms: Date.now() - started,
+  collect: { files: collect.files, episodes: collect.episodes, inserted: collect.inserted, bytes: collect.bytes },
+  shadowRecall: { candidates: recent.length, withHits: shadowLogged },
+  agentMemory,
+  observe,
+  capacity,
+};
+log(summary);
+console.log(JSON.stringify(summary, null, 2));
+if (agentMemory.status !== 'ok' && agentMemory.status !== 'unavailable') {
+  console.error(`[dsh-learning] WARNING agent memory ${agentMemory.status}: pending=${agentMemory.pending}/50 confirmedChars=${agentMemory.confirmedChars}/${agentMemory.budget}`);
+}
+process.exit(observe.stopped === 'llm_unavailable' ? 2 : 0);

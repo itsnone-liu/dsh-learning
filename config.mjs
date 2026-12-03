@@ -1,0 +1,89 @@
+/**
+ * Central configuration. Everything is env-overridable so a cron entry can tune a
+ * single run without touching code, and so tests can point at a temp home.
+ *
+ * Deliberate defaults (see docs/04-minimal-design.md):
+ *   - bounded work per run   : 40 sessions / 40 MB of raw log
+ *   - shadow mode by default : learning never writes into the live agent's recall
+ *   - no timers              : scheduling is the caller's job (cron + flock)
+ * @module dsh-learning/config
+ */
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const HOME = process.env.DSH_LEARNING_HOME || join(homedir(), '.dsh-learning');
+
+function int(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export const config = {
+  home: HOME,
+  dbPath: process.env.DSH_LEARNING_DB || join(HOME, 'learning.db'),
+  pauseFile: join(HOME, 'PAUSE'),
+  lockFile: join(HOME, 'run.lock'),
+  logFile: join(HOME, 'learning.log'),
+
+  // Where the harness keeps session logs and session metadata.
+  dshHome: process.env.DSH_HOME || join(homedir(), '.dsh'),
+  sessionsRoot: process.env.DSH_LEARNING_SESSIONS || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions'),
+  archiveRoot: process.env.DSH_LEARNING_ARCHIVE || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions-archive'),
+
+  // Per-run budgets: a run that hits either limit stops cleanly and the next run
+  // continues from the checkpoint.
+  maxSessionsPerRun: int('DSH_LEARNING_MAX_SESSIONS', 40),
+  maxRawBytesPerRun: int('DSH_LEARNING_MAX_BYTES', 40 * 1024 * 1024),
+  maxEventsPerSession: int('DSH_LEARNING_MAX_EVENTS', 20000),
+
+  // Episode shaping: how much of one turn we keep. These are the ONLY knobs that
+  // decide prompt size downstream, so they stay small on purpose.
+  objectiveChars: int('DSH_LEARNING_OBJECTIVE_CHARS', 400),
+  resultChars: int('DSH_LEARNING_RESULT_CHARS', 600),
+  argDigestChars: int('DSH_LEARNING_ARG_CHARS', 200),
+  outputHeadChars: int('DSH_LEARNING_OUT_HEAD', 200),
+  outputTailChars: int('DSH_LEARNING_OUT_TAIL', 300),
+  maxAttemptsPerEpisode: int('DSH_LEARNING_MAX_ATTEMPTS', 24),
+  maxEvidenceRefs: int('DSH_LEARNING_MAX_EVIDENCE', 12),
+
+  // Recall / injection ceiling. Shadow mode reports what WOULD be injected.
+  recallTokens: int('DSH_LEARNING_RECALL_ITEMS', 3),
+  recallMaxChars: int('DSH_LEARNING_RECALL_CHARS', 1000),
+
+  llm: {
+    // Resolution order is documented in learner/llm.mjs.
+    baseURL: process.env.DSH_LEARNING_BASE_URL || 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    model: process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+    apiKey: process.env.DSH_LEARNING_API_KEY || '',
+    apiKeyEnvCandidates: (process.env.DSH_LEARNING_KEY_ENVS || 'TOKENPLAN_API_KEY,DASHSCOPE_TOKENPLAN_API_KEY,DASHSCOPE_API_KEY').split(','),
+    timeoutMs: int('DSH_LEARNING_LLM_TIMEOUT_MS', 120000),
+    maxOutputTokens: int('DSH_LEARNING_LLM_MAX_TOKENS', 700),
+    // Batch extraction is a classification task; a reasoning chain costs the whole
+    // output budget and yields an empty answer on this endpoint. See learner/llm.mjs.
+    disableThinking: process.env.DSH_LEARNING_THINKING !== 'on',
+    maxPromptChars: int('DSH_LEARNING_LLM_PROMPT_CHARS', 14000),
+    maxCallsPerRun: int('DSH_LEARNING_LLM_CALLS', 20),
+  },
+
+  // Capacity governance for cognition rows (mirrors the diagnosis: a store that
+  // only grows is worse than no store).
+  activeMaxRecords: int('DSH_LEARNING_ACTIVE_MAX', 300),
+  activeMaxChars: int('DSH_LEARNING_ACTIVE_CHARS', 120000),
+  retireIdleDays: int('DSH_LEARNING_RETIRE_DAYS', 30),
+};
+
+export function isPaused() {
+  try {
+    return require_fs_exists(config.pauseFile);
+  } catch {
+    return false;
+  }
+}
+
+// Local import kept at the bottom so the module has no side effects at load time.
+import { existsSync } from 'node:fs';
+function require_fs_exists(p) {
+  return existsSync(p);
+}
