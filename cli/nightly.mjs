@@ -50,13 +50,20 @@ const limits = {
   maxEvidenceRefs: config.maxEvidenceRefs,
 };
 
-const collect = runCollect(db, {
-  roots,
+// One pass per root so a foreign machine's sessions keep their own identity.
+const collects = roots.map((root) => runCollect(db, {
+  roots: [root],
   limits,
   maxSessions: config.maxSessionsPerRun,
   maxBytes: config.maxRawBytesPerRun,
-  machine: machineId(),
-});
+  machine: config.rootMachines[root] ?? machineId(),
+}));
+const collect = collects.reduce((acc, c) => ({
+  files: acc.files + c.files,
+  episodes: acc.episodes + c.episodes,
+  inserted: acc.inserted + c.inserted,
+  bytes: acc.bytes + c.bytes,
+}), { files: 0, episodes: 0, inserted: 0, bytes: 0 });
 
 /**
  * Shadow recall: for each episode collected in THIS run, ask "what would we have

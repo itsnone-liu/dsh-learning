@@ -100,7 +100,10 @@ export function collectFile(db, file, { limits, machine }) {
   if (!header) return { episodes: 0, inserted: 0, updated: 0, skipped: 'no_session_header' };
 
   const cwd = header.cwd ?? '';
-  const project = cwd ? basename(cwd) : 'unknown';
+  // Windows sessions carry Windows paths ("D:\\AI-Teaching-Assistant"), where POSIX
+  // basename() returns the whole string. Split on both separators so a project keeps
+  // one name no matter which machine learned it.
+  const project = cwd ? (String(cwd).split(/[\\/]/).filter(Boolean).pop() ?? 'unknown') : 'unknown';
   const episodes = normalizeSession(
     events,
     { sessionId: file.sessionId, machineId: machine, project, rawBytes: file.size },

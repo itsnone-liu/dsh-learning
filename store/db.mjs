@@ -358,7 +358,7 @@ export function setCheckpoint(db, machineId, project, { last_time, last_session 
  * most recent activity so a nightly run with a small limit still learns today's
  * work first (backfill passes an explicit `order: 'oldest'` instead).
  */
-export function listPendingSessions(db, { limit = 8, order = 'recent' } = {}) {
+export function listPendingSessions(db, { limit = 8, order = 'recent', minEpisodes = 1 } = {}) {
   const dir = order === 'oldest' ? 'ASC' : 'DESC';
   return db.prepare(
     `SELECT e.session_id, e.project, e.machine_id,
@@ -371,9 +371,10 @@ export function listPendingSessions(db, { limit = 8, order = 'recent' } = {}) {
        LEFT JOIN sessions_learned sl ON sl.session_id = e.session_id
       WHERE COALESCE(sl.learned_until, 0) < COALESCE(e.ended_at, e.started_at)
       GROUP BY e.session_id, e.project, e.machine_id
+     HAVING COUNT(*) >= ?
       ORDER BY MAX(e.ended_at) ${dir}
       LIMIT ?`,
-  ).all(limit);
+  ).all(minEpisodes, limit);
 }
 
 /** Episodes of one session, oldest first — the unit's raw material. */

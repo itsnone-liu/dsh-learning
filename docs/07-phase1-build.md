@@ -342,3 +342,55 @@ open_sample:stock-selector-v2  open_sample:stock-selector-v2
 
 同时 nightly 的采集根目录改为**多根**：`sessionsRoot + archiveRoot + DSH_LEARNING_EXTRA_ROOTS`，
 这样别的 DSH home（或别的机器 rsync 过来的会话）可以用同一套代码当材料，不用改一行采集逻辑。
+
+---
+
+## 10. 2026-12-03e · 接入第二台机器（芒种）的会话做材料
+
+### 10.1 为什么
+
+库里 90% 的 episode 来自同一个项目，Q2（跨任务识别同一问题）因此无法移动——
+这是材料问题，不是模型问题。芒种（Windows 10 + Cygwin，`pc@100.84.28.40:2222`）上有
+383 + 21 个 DSH 会话，格式与本机完全相同（`session.v4.jsonl.zstd`），可以直接当材料。
+
+### 10.2 搬运与采集（三个坑）
+
+1. **远端没有 rsync**（Cygwin 未装）→ 改 `ssh "cd …&& tar cf - ." | tar xf -`；
+   第一次加 `-z` 在 117 MB 上中途断流（`gzip: unexpected end of file`），去掉压缩 + `ServerAliveInterval` 后稳定。
+2. **机器身份不能继承**：采集器原本全局用一个 `machineId()`，会把芒种的路径记成"本机"的事实，
+   而 machine 作用域恰好按 id 过滤 → 会泄漏错误的主机事实。
+   现在按 root 指定机器：`DSH_LEARNING_ROOT_MACHINES=<path>=mangzhong@desktop-n0hhqn3`，
+   nightly/CLI 每个 root 单独跑一次采集。
+3. **Windows 路径的 basename**：POSIX `basename("D:\\AI-Teaching-Assistant")` 返回整串，
+   项目名变成 `D:\AI-Teaching-Assistant`。改为按 `/` 和 `\` 双分隔符取尾段，并对已有行做了一次重命名。
+
+### 10.3 实测
+
+```
+搬运      ：117 MB / 3 个项目目录（383 + 21 + 0 会话）
+采集      ：448 文件 → 1621 episode（其中芒种 978，来自 AI-Teaching-Assistant 854 + g1 124）
+机器分布  ：RainYun 643 / mangzhong 978
+认知      ：34 → 45 条（active 21 / candidate 24），其中 insight 2 条
+```
+
+芒种材料立刻产出了不同的知识形态（本机学不到的）：
+
+- `[active/lesson 0.8]` dsh 的 session list 看不到当前会话，因为 `#listPersistedSessions`
+  只匹配 `session.jsonl(.zstd)`，而新格式写的是 `session.v4.jsonl.zstd`；
+- `[candidate/env_fact 0.9]` 课件流水线根目录 `D:\qjcNetDiskDownload\deepseek-harness\project\103`，
+  Python 要走 `OpenTutor\apps\api\.venv\Scripts\python`；
+- `[candidate/procedure 0.85]` 百度网盘批量上传脚本 `_upload_pairs.py`：清单是
+  `<本地绝对路径>\t<远端完整路径>`，3 线程，`--dry` 预演；
+- `[candidate/lesson 0.7]` Tailscale 卡死是三进程互锁，重启 `tailscale-ipn.exe` 恢复。
+
+### 10.4 长尾与成本（新发现的形态问题）
+
+芒种 391 个待学 session 里 **378 个只有 1–2 个 episode**，12 个 ≥6 个 episode 但覆盖 443 个 episode。
+按 session 学的成本因此是长尾主导：学完 378 个碎会话要 378 次调用，几乎全是 NONE。
+
+对策（已实现）：`--min-episodes N` 只在 SQL 里 `HAVING COUNT(*) >= N` 过滤，先把稠密会话学掉；
+碎会话留给 nightly 慢慢消化，或一次性低优先级清空。
+
+另外发现：芒种的部分会话（AI-Teaching-Assistant）会触发内容审核（`data_inspection_failed`），
+而 observe 路径原先只把它当普通错误 → 该 session 每晚重试、永远烧预算。
+现在 L2 调用被拒时同样以 `learn_state='blocked'` 关闭并记 `provider_blocked`。

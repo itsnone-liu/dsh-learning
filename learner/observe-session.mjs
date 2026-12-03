@@ -141,7 +141,7 @@ export async function digestSession(session, episodes, cfg, completeFn, counters
  */
 export async function observeSessions(db, config, {
   limit = 6, maxCalls = config.llm.maxCallsPerRun, order = 'recent',
-  dryRun = false, completeFn = complete, log = () => {},
+  dryRun = false, completeFn = complete, log = () => {}, minEpisodes = 1,
 } = {}) {
   const cfg = unitConfig(config);
   const stats = {
@@ -151,7 +151,10 @@ export async function observeSessions(db, config, {
     errors: [], stopped: null, dryRun, order,
   };
 
-  const pending = listPendingSessions(db, { limit, order });
+  // minEpisodes exists because backlog is long-tailed: learning 378 one-turn sessions
+  // costs 378 calls and teaches almost nothing, while 12 dense sessions cover the
+  // same amount of material. Cost goes where the information is.
+  const pending = listPendingSessions(db, { limit, order, minEpisodes });
   stats.sessions = pending.length;
   if (pending.length === 0) return stats;
 
@@ -227,6 +230,22 @@ export async function observeSessions(db, config, {
       raw = await completeFn(body, cfg.llm, { system: SESSION_OBSERVER_SYSTEM });
       out = asText(raw);
     } catch (error) {
+      if (isContentBlocked(error) && !dryRun) {
+        // Same wall as the chunk path: the provider refuses this session's text, so it
+        // is closed as 'blocked' instead of sitting in the queue and re-burning budget
+        // every night. (Observed on 芒种's AI-Teaching-Assistant sessions.)
+        stats.blockedSessions += 1;
+        recordStage(db, { episode_id: last.episode_id, stage: 'session', signal: 'provider_blocked', value: 0 });
+        markSessionLearned(db, {
+          session_id: session.session_id, machine_id: session.machine_id, project: session.project,
+          learned_until: Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0)),
+          episodes_learned: episodes.length, digest_mode: digest.mode, learn_state: 'blocked',
+          notes: 'provider_content_block on the observation call',
+        });
+        for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
+        log({ session: session.session_id, mode: digest.mode, blocked: true });
+        continue;
+      }
       const message = error instanceof LlmError
         ? `${error.message}${error.status ? ` (${error.status})` : ''}`
         : String(error?.message ?? error);

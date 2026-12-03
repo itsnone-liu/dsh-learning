@@ -27,6 +27,7 @@ function arg(name, fallback) {
 const dryRun = Boolean(arg('dry-run', false));
 const budget = Number(arg('budget', 200));
 const batch = Number(arg('batch', 12));
+const minEpisodes = Number(arg('min-episodes', 1));
 
 if (isPaused()) {
   console.log(JSON.stringify({ paused: true, hint: 'run: bin/dsh-learning resume' }));
@@ -55,6 +56,7 @@ if (dryRun) {
 const started = Date.now();
 const stats = await observeSessions(db, config, {
   limit: batch,
+  minEpisodes,
   maxCalls: budget,
   order: 'oldest',
   log: (rec) => console.log(JSON.stringify(rec)),

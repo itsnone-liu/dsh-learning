@@ -35,6 +35,18 @@ export const config = {
   // Comma-separated; every root is collected with the same code path.
   extraSessionRoots: (process.env.DSH_LEARNING_EXTRA_ROOTS || '')
     .split(',').map((s) => s.trim()).filter(Boolean),
+  // Foreign roots must not inherit THIS machine's identity: env facts scoped to a
+  // machine are filtered by id, so mislabelling would leak another host's paths as
+  // if they were local. Format: "path=machine-id,path=machine-id".
+  rootMachines: Object.fromEntries(
+    (process.env.DSH_LEARNING_ROOT_MACHINES || '')
+      .split(',').map((s) => s.trim()).filter(Boolean)
+      .map((pair) => {
+        const i = pair.lastIndexOf('=');
+        return i === -1 ? null : [pair.slice(0, i).trim(), pair.slice(i + 1).trim()];
+      })
+      .filter(Boolean),
+  ),
 
   // Per-run budgets: a run that hits either limit stops cleanly and the next run
   // continues from the checkpoint.

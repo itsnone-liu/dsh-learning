@@ -25,7 +25,7 @@ if (isPaused()) {
 }
 
 const extraRoot = arg('root', null);
-const roots = [config.sessionsRoot, config.archiveRoot, ...(extraRoot ? [extraRoot] : [])]
+const roots = [config.sessionsRoot, config.archiveRoot, ...config.extraSessionRoots, ...(extraRoot ? [extraRoot] : [])]
   .filter((r) => r && existsSync(r));
 
 if (roots.length === 0) {
@@ -34,21 +34,32 @@ if (roots.length === 0) {
 }
 
 const db = openStore(config.dbPath);
-const stats = runCollect(db, {
-  roots,
-  limits: {
-    objectiveChars: config.objectiveChars,
-    resultChars: config.resultChars,
-    argDigestChars: config.argDigestChars,
-    outputHeadChars: config.outputHeadChars,
-    outputTailChars: config.outputTailChars,
-    maxAttemptsPerEpisode: config.maxAttemptsPerEpisode,
-    maxEvidenceRefs: config.maxEvidenceRefs,
-  },
+const limits = {
+  objectiveChars: config.objectiveChars,
+  resultChars: config.resultChars,
+  argDigestChars: config.argDigestChars,
+  outputHeadChars: config.outputHeadChars,
+  outputTailChars: config.outputTailChars,
+  maxAttemptsPerEpisode: config.maxAttemptsPerEpisode,
+  maxEvidenceRefs: config.maxEvidenceRefs,
+};
+
+// One pass per root, each with its own machine identity: a foreign machine's
+// sessions must not be recorded as if they happened here.
+const perRootStats = roots.map((root) => runCollect(db, {
+  roots: [root],
+  limits,
   maxSessions: Number(arg('sessions', config.maxSessionsPerRun)),
   maxBytes: Number(arg('bytes', config.maxRawBytesPerRun)),
-  machine: machineId(),
-});
+  machine: config.rootMachines[root] ?? machineId(),
+}));
+const stats = perRootStats.reduce((acc, s) => ({
+  files: acc.files + s.files,
+  episodes: acc.episodes + s.episodes,
+  inserted: acc.inserted + s.inserted,
+  bytes: acc.bytes + s.bytes,
+  skipped: [...acc.skipped, ...(s.skipped ?? [])],
+}), { files: 0, episodes: 0, inserted: 0, bytes: 0, skipped: [] });
 
 const total = db.prepare('SELECT COUNT(*) AS n FROM episode').get();
 const byOutcome = db.prepare('SELECT outcome, COUNT(*) AS n FROM episode GROUP BY outcome').all();
