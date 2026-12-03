@@ -158,3 +158,32 @@ test('an empty or unknown project filter must not look like "nothing exists"', (
   assert.ok(unknown.hits >= 1, 'an unknown project must fall back to searching all projects');
   assert.match(unknown.text, /matched nothing/);
 });
+
+test('the conclusion row links to the cognition it produced', async () => {
+  const db = mk();
+  for (let i = 0; i < 3; i += 1) upsertEpisode(db, ep(i, { session: 'sL' }));
+  const seed = { kind: 'open_sample', ref: 'sL#t1', episode: db.prepare('SELECT * FROM episode LIMIT 1').get() };
+  const res = await researchSeed(db, cfg, seed, {
+    completeFn: async () => ({
+      text: JSON.stringify({
+        conclude: {
+          type: 'NEW_COGMENT', kind: 'procedure', scope: 'project', confidence: 0.7,
+          content: '运行测试前先导出 PYTHONPATH=src，否则导入失败',
+          evidence: ['sL:1', 'sL:2'],
+        },
+      }),
+    }),
+  });
+  const trail = db.prepare("SELECT cognition_id FROM research_trail WHERE conclusion='NEW_COGMENT'").get();
+  assert.equal(trail.cognition_id, res.cognition_id, 'trail must point at the cognition it created');
+});
+
+test('a seed already researched recently is not picked again', () => {
+  const db = mk();
+  for (let i = 0; i < 6; i += 1) upsertEpisode(db, ep(i, { session: 'sM', outcome: 'failed' }));
+  const first = selectSeeds(db, { n: 3, openPercent: 0, day: '2026-12-03' });
+  assert.ok(first.length > 0);
+  recordTrail(db, { seed_kind: first[0].kind, seed_ref: first[0].ref, conclusion: 'NOTHING' });
+  const second = selectSeeds(db, { n: 3, openPercent: 0, day: '2026-12-03' });
+  assert.ok(!second.some((s) => s.ref === first[0].ref), 'researched seed must be skipped');
+});

@@ -189,7 +189,7 @@ export async function observeSessions(db, config, {
         markSessionLearned(db, {
           session_id: session.session_id, machine_id: session.machine_id, project: session.project,
           learned_until: Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0)),
-          episodes_learned: episodes.length, digest_mode: 'blocked',
+          episodes_learned: episodes.length, digest_mode: 'blocked', learn_state: 'blocked',
           notes: 'provider_content_block: input refused by moderation, nothing learned',
         });
         for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
@@ -268,6 +268,13 @@ export async function observeSessions(db, config, {
     // The watermark is the contract that makes a re-run free: nothing is re-learned
     // unless the session grew past this point.
     const watermark = Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0));
+    // Coverage is not comprehension (review 2026-12-03-2 §4): a session whose episodes
+    // are all "observed" may have taught nothing, or may have lost slices to the
+    // provider filter. The state is recorded so the queue can never be mistaken for
+    // "everything was understood".
+    const learnState = (parsed.candidates.length > 0
+      ? 'understood'
+      : (digest.blocked ?? 0) > 0 ? 'partial' : 'nothing');
     markSessionLearned(db, {
       session_id: session.session_id,
       machine_id: session.machine_id,
@@ -275,6 +282,7 @@ export async function observeSessions(db, config, {
       learned_until: watermark,
       episodes_learned: episodes.length,
       digest_mode: digest.mode,
+      learn_state: learnState,
       notes: digest.text.slice(0, 4000),
     });
     for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);

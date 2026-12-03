@@ -4,11 +4,11 @@
 **Phase 0 文档已完成；Phase 1 确定性内核已上线（影子模式）；P2-0 学习单位已改为 session**：每日 04:40 由 cron 跑，采集真实工作轨迹 → **按会话**学候选认知 → 只记录"会注入什么"，绝不注入生产会话。
 
 ```bash
-node --test tests/*.test.mjs     # 62 个用例
+node --test tests/*.test.mjs     # 65 个用例
 bin/dsh-learning nightly         # 采集+影子召回+按 session 学习+晋升+容量治理
 bin/dsh-learning backfill --budget 240   # 一次性消化历史积压（session 单位，可重入）
 bin/dsh-learning research --seeds 6      # 研究者循环：自主提问、检索历史、形成认知/方法论
-bin/dsh-learning status          # 五环节指标与"重复无效探索"基线
+bin/dsh-learning status          # 五环节指标 + 验收四问 + 学习状态分布
 bin/dsh-learning pause|resume    # 秒级暂停
 ```
 

@@ -10,9 +10,10 @@
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
-import { openStore, ensureEpisodeIndex } from '../store/db.mjs';
+import { openStore, ensureEpisodeIndex, backfillLearnState } from '../store/db.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
+import { runResearch } from '../learner/research.mjs';
 import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
 import { recall, logShadow } from '../recall/recall.mjs';
 import { memoryHealth } from '../lib/memory-health.mjs';
@@ -91,7 +92,15 @@ const agentMemory = memoryHealth();
 // turn debugging, but cron uses this path: it is the only one that can see a
 // session repeat a failure.
 ensureEpisodeIndex(db);
+backfillLearnState(db);
 const observe = await observeSessions(db, config, { limit: config.sessionUnitsPerRun });
+
+/**
+ * Researcher loop (docs/08 §3): a handful of seeds per night, on the pro model.
+ * It runs after observation so it can read what tonight taught, and it is bounded by
+ * seeds rather than by time — a night with three seeds costs about a minute.
+ */
+const research = await runResearch(db, config, { seeds: config.researchSeedsPerRun });
 const promotion = reevaluateCandidates(db);
 const capacity = enforceCapacity(db, {
   maxRecords: config.activeMaxRecords,
@@ -107,6 +116,7 @@ const summary = {
   shadowRecall: { candidates: recent.length, withHits: shadowLogged },
   agentMemory,
   observe,
+  research,
   capacity,
 };
 log(summary);

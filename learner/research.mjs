@@ -43,10 +43,17 @@ export function selectSeeds(db, {
   const seen = new Set();
   // Reserved room for the open sample: without it, failures always fill the quota
   // first and the system never looks at work that simply went well (review §2).
+  // Do not research the same seed night after night: without this, every run picks
+  // the same "most recent failure" and the budget is spent re-confirming NOTHING.
+  const researched = new Set(
+    db.prepare('SELECT DISTINCT seed_ref FROM research_trail WHERE at >= ?')
+      .all(Date.now() - 14 * 86_400_000)
+      .map((r) => r.seed_ref),
+  );
   const openQuota = Math.max(1, Math.round((n * openPercent) / 100));
   const failureCap = Math.max(0, n - openQuota);
   const push = (seed, cap = n) => {
-    if (seeds.length >= cap || seen.has(seed.ref)) return false;
+    if (seeds.length >= cap || seen.has(seed.ref) || researched.has(seed.ref)) return false;
     seen.add(seed.ref);
     seeds.push(seed);
     return true;
@@ -226,8 +233,20 @@ export async function researchSeed(db, config, seed, {
     try {
       out = await completeFn(prompt, llm, { system: RESEARCHER_SYSTEM });
     } catch (error) {
-      if (isContentBlocked(error)) { stats.error = 'provider_blocked'; break; }
+      if (isContentBlocked(error)) {
+        // The provider refused the seed's text. Retrying is pointless; record it so the
+        // seed is skipped for a while and the run log does not read like a real answer.
+        stats.error = 'provider_blocked';
+        stats.conclusion = 'provider_blocked';
+        recordTrail(db, {
+          seed_kind: seed.kind, seed_ref: seed.ref, round,
+          conclusion: 'provider_blocked',
+          note: 'input refused by provider content moderation',
+        });
+        break;
+      }
       stats.error = error instanceof LlmError ? error.message : String(error?.message ?? error);
+      stats.conclusion = 'error';
       break;
     }
     const text = typeof out === 'string' ? out : String(out?.text ?? '');
@@ -250,13 +269,17 @@ export async function researchSeed(db, config, seed, {
 
     if (parsed.conclude) {
       stats.conclusion = String(parsed.conclude.type ?? 'NOTHING');
+      // Apply first, record second: the trail row must carry the cognition id, or the
+      // link between "what the model concluded" and "what got stored" is lost — and
+      // every downstream metric (Q3/Q4) silently reads zero.
+      if (!dryRun) stats.cognition_id = applyConclusion(db, seed, parsed.conclude);
       recordTrail(db, {
         seed_kind: seed.kind, seed_ref: seed.ref, round,
         question: parsed.conclude.question ?? null,
         conclusion: stats.conclusion,
+        cognition_id: stats.cognition_id,
         note: clip(JSON.stringify(parsed.conclude), 1200),
       });
-      if (!dryRun) stats.cognition_id = applyConclusion(db, seed, parsed.conclude);
       stats.calls = callsUsed;
       return stats;
     }

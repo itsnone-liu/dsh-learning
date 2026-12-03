@@ -504,3 +504,34 @@ export function getCognitionById(db, id) {
        FROM cognition WHERE id = ?`,
   ).get(String(id)) ?? null;
 }
+
+
+/**
+ * One-off: infer learn_state for sessions learned before the column existed.
+ *
+ * Deterministic and conservative: a session is 'understood' only if a stored
+ * cognition actually cites one of its turns; 'blocked' if the digest was refused;
+ * everything else is 'nothing' (processed, no knowledge extracted). Runs once, then
+ * a meta flag stops it.
+ */
+export function backfillLearnState(db, { force = false } = {}) {
+  if (!force && getMeta(db, 'learn_state_backfilled', '0') === '1') return 0;
+  const sessions = db.prepare('SELECT session_id, digest_mode FROM sessions_learned WHERE learn_state IS NULL').all();
+  const cited = new Set();
+  for (const row of db.prepare('SELECT evidence_refs FROM cognition').all()) {
+    let refs = [];
+    try { refs = JSON.parse(row.evidence_refs ?? '[]'); } catch { refs = []; }
+    for (const r of refs) {
+      const sid = typeof r === 'string' ? r.split(':')[0] : r?.session_id;
+      if (sid) cited.add(sid);
+    }
+  }
+  let n = 0;
+  for (const s of sessions) {
+    const state = s.digest_mode === 'blocked' ? 'blocked' : (cited.has(s.session_id) ? 'understood' : 'nothing');
+    db.prepare('UPDATE sessions_learned SET learn_state = ? WHERE session_id = ?').run(state, s.session_id);
+    n += 1;
+  }
+  setMeta(db, 'learn_state_backfilled', '1');
+  return n;
+}
