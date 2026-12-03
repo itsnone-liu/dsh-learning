@@ -1,0 +1,335 @@
+/**
+ * The researcher loop (docs/08 §3): a model with tools, not a similarity search.
+ *
+ * What is deterministic here: the tool surface, the budgets, the evidence gate, the
+ * trail. What is NOT deterministic: which question to ask next, which tool to use,
+ * whether the finding generalises, and whether the answer is "nothing".
+ *
+ * Seeds are chosen by cheap salience (failures, repeats, conflicts, plus a deliberate
+ * open sample of successful work) — that is the only place the system decides where
+ * to look, and it decides only *where*, never *what*.
+ * @module dsh-learning/learner/research
+ */
+import { complete, LlmError, isContentBlocked, withModel } from './llm.mjs';
+import { RESEARCHER_SYSTEM, renderCognition } from './prompts.mjs';
+import { parseResearch, KIND_MAX_CHARS } from './parse.mjs';
+import { applyCandidate } from './curate.mjs';
+import { renderEpisodeCompact } from './sessionize.mjs';
+import {
+  searchEpisodes, searchCognition, recordTrail, getCognitionById,
+  recordStage, ensureEpisodeIndex,
+} from '../store/db.mjs';
+
+const clip = (s, n) => {
+  const x = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return x.length > n ? `${x.slice(0, n - 1)}…` : x;
+};
+
+// ───────────────────────────── seeds (salience, not triggers) ─────────────────────────────
+
+/**
+ * Pick seeds for one night.
+ *
+ * Mixture on purpose (review §2): two failure-driven signals and one OPEN sample of
+ * ordinary work. A system that only learns from errors learns to avoid errors; the
+ * review's own example (the courseware pipeline that evolved from "build everything"
+ * to "pick a style, analyse, sample, adjust, batch") produced no error at all.
+ */
+export function selectSeeds(db, {
+  n = 6, openPercent = 40, windowDays = 30, day = new Date().toISOString().slice(0, 10),
+} = {}) {
+  const since = Date.now() - windowDays * 86_400_000;
+  const seeds = [];
+  const seen = new Set();
+  // Reserved room for the open sample: without it, failures always fill the quota
+  // first and the system never looks at work that simply went well (review §2).
+  const openQuota = Math.max(1, Math.round((n * openPercent) / 100));
+  const failureCap = Math.max(0, n - openQuota);
+  const push = (seed, cap = n) => {
+    if (seeds.length >= cap || seen.has(seed.ref)) return false;
+    seen.add(seed.ref);
+    seeds.push(seed);
+    return true;
+  };
+
+  // 1. repeated failures: the same fingerprint twice or more (the baseline metric).
+  for (const row of db.prepare(
+    `SELECT substr(json_extract(attempts,'$[0].digest'),1,40) AS d, COUNT(*) AS n, MAX(started_at) AS last
+       FROM episode
+      WHERE started_at >= ? AND outcome = 'failed' AND attempts LIKE '%digest%'
+      GROUP BY d HAVING n >= 2 ORDER BY n DESC LIMIT 20`,
+  ).all(since)) {
+    const ep = db.prepare(
+      `SELECT * FROM episode WHERE started_at >= ? AND attempts LIKE ? ORDER BY started_at DESC LIMIT 1`,
+    ).get(since, `%${row.d}%`);
+    if (ep) push({ kind: 'repeated_failure', ref: ep.episode_id, episode: ep, weight: row.n }, failureCap);
+  }
+
+  // 2. unexplained failures: a turn ended badly and nothing in the store explains it.
+  for (const ep of db.prepare(
+    `SELECT * FROM episode WHERE started_at >= ? AND outcome = 'failed'
+      ORDER BY started_at DESC LIMIT 20`,
+  ).all(since)) {
+    push({ kind: 'unexplained_failure', ref: ep.episode_id, episode: ep, weight: 1 }, failureCap);
+  }
+
+  // 3. OPEN sample: successful work, deterministic per day (no RNG, so a run is
+  //    reproducible and two nights do not research the same session).
+  const pool = db.prepare(
+    `SELECT * FROM episode WHERE started_at >= ? AND outcome = 'ok'
+      ORDER BY length(attempts) DESC LIMIT 200`,
+  ).all(since);
+  const hash = (s) => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0) / 4294967296;
+  };
+  const ranked = pool
+    .map((ep) => ({ ep, k: hash(`${day}:${ep.episode_id}`) }))
+    .sort((a, b) => a.k - b.k);
+  // The quota is a floor, not a ceiling: if failures were scarce, ordinary work fills
+  // the rest of the night rather than leaving the budget unused.
+  const openTarget = Math.max(openQuota, n - seeds.length);
+  let open = 0;
+  for (const { ep } of ranked) {
+    if (open >= openTarget) break;
+    const seed = { kind: 'open_sample', ref: ep.episode_id, episode: ep, weight: 1 };
+    if (push(seed)) open += 1;
+  }
+  return seeds;
+}
+
+// ───────────────────────────────── tool surface ─────────────────────────────────
+
+/**
+ * The only way the model can look at the world. Each tool returns compact text plus
+ * a hit count; nothing here interprets relevance, and nothing writes.
+ */
+export function makeTools(db, { maxChars = 6000 } = {}) {
+  // ep.search needs the derived index; building it here keeps every caller honest.
+  try { ensureEpisodeIndex(db); } catch { /* readonly store: caller built it already */ }
+  const budget = (text) => clip(text, maxChars);
+  const tools = {
+    'ep.search': (args) => {
+      const rows = searchEpisodes(db, String(args.q ?? ''), {
+        limit: Math.min(Number(args.limit ?? 6), 10), project: args.project ?? null,
+      });
+      const text = rows.map((r) => `[${r.episode_id}] (${r.outcome}) ${clip(r.objective, 200)}\n   got: ${clip(r.result, 160)}`).join('\n');
+      return { hits: rows.length, text: text || '(no episodes matched)' };
+    },
+    'ep.get': (args) => {
+      const ep = db.prepare('SELECT * FROM episode WHERE episode_id = ?').get(String(args.id ?? ''));
+      if (!ep) return { hits: 0, text: '(no such episode)' };
+      return { hits: 1, text: budget(renderEpisodeCompact(ep)) };
+    },
+    'cog.search': (args) => {
+      const rows = searchCognition(db, String(args.q ?? ''), { limit: 8 });
+      return {
+        hits: rows.length,
+        text: rows.length ? renderCognition(rows, { max: 8, chars: 220 }) : '(nothing stored matches)',
+      };
+    },
+    'cog.get': (args) => {
+      const row = getCognitionById(db, String(args.id ?? ''));
+      if (!row) return { hits: 0, text: '(no such cognition)' };
+      return { hits: 1, text: `[${row.id}] (${row.kind}/${row.scope}, ${row.status})\n${clip(row.content, 900)}\nevidence: ${clip(row.evidence_refs, 400)}` };
+    },
+    'sess.digest': (args) => {
+      const row = db.prepare('SELECT * FROM sessions_learned WHERE session_id = ?').get(String(args.id ?? ''));
+      if (!row?.notes) return { hits: 0, text: '(no digest stored for that session)' };
+      return { hits: 1, text: budget(`SESSION ${row.session_id} project=${row.project} turns=${row.episodes_learned}\n${row.notes}`) };
+    },
+    'pattern.repeats': (args) => {
+      const days = Math.min(Number(args.days ?? 14), 90);
+      const rows = db.prepare(
+        `SELECT json_extract(attempts,'$[0].digest') AS d, COUNT(*) AS n
+           FROM episode WHERE started_at >= ? AND attempts LIKE '%digest%'
+          GROUP BY d HAVING n >= 2 ORDER BY n DESC LIMIT 10`,
+      ).all(Date.now() - days * 86_400_000);
+      return {
+        hits: rows.length,
+        text: rows.length ? rows.map((r) => `${r.n}x ${r.d}`).join('\n') : '(no repeats in window)',
+      };
+    },
+    'stats': () => {
+      const c = db.prepare('SELECT status, COUNT(*) AS n FROM cognition GROUP BY status').all();
+      const k = db.prepare('SELECT kind, COUNT(*) AS n FROM cognition GROUP BY kind').all();
+      return { hits: 1, text: `cognition ${JSON.stringify(c)} kinds ${JSON.stringify(k)}` };
+    },
+  };
+  return tools;
+}
+
+// ───────────────────────────────── the loop ─────────────────────────────────
+
+function renderSeed(seed) {
+  const head = `SEED ${seed.kind} ${seed.ref}`;
+  const ep = seed.episode;
+  if (!ep) return head;
+  return `${head}\n${renderEpisodeCompact(ep, { attemptCount: 8, attemptChars: 200 })}`;
+}
+
+/**
+ * Run the research loop over one seed.
+ *
+ * Rounds: (plan -> tools -> plan...) then a forced conclusion. Every turn and every
+ * tool result is written to research_trail, so a claim can always be traced back to
+ * the questions that produced it.
+ */
+export async function researchSeed(db, config, seed, {
+  completeFn = complete, rounds = config.researchRounds,
+  callsPerSeed = config.researchCallsPerSeed, evidenceChars = config.researchEvidenceChars,
+  dryRun = false,
+} = {}) {
+  const tools = makeTools(db, { maxChars: evidenceChars });
+  const llm = withModel(config.llm, 'research');
+  const stats = { seed: seed.ref, kind: seed.kind, calls: 0, toolCalls: 0, conclusion: 'none', cognition_id: null, error: null };
+  const transcript = [];
+  let callsUsed = 0;
+
+  // rounds plan-turns + 1 forced conclusion. Without the forced turn every seed that
+  // keeps searching ends as "budget_exhausted", which is indistinguishable from a
+  // parse failure in the logs and hides the model's actual judgement.
+  for (let round = 0; round <= Math.max(1, rounds); round += 1) {
+    const forced = round === Math.max(1, rounds);
+    const prompt = [
+      renderSeed(seed),
+      '',
+      transcript.length ? `EVIDENCE SO FAR:\n${transcript.join('\n\n')}` : '',
+      '',
+      forced
+        ? 'You are out of research rounds. CONCLUDE NOW from the evidence you already have:'
+        : `Round ${round + 1} of ${rounds}. Ask up to 3 tool calls, or conclude.`,
+      forced
+        ? 'Reply with ONE JSON object: {"conclude": ...}. NOTHING is a valid, honest answer.'
+        : 'Reply with ONE JSON object, nothing else.',
+    ].filter(Boolean).join('\n');
+
+    if (callsUsed >= callsPerSeed) break;
+    callsUsed += 1;
+
+    let out;
+    try {
+      out = await completeFn(prompt, llm, { system: RESEARCHER_SYSTEM });
+    } catch (error) {
+      if (isContentBlocked(error)) { stats.error = 'provider_blocked'; break; }
+      stats.error = error instanceof LlmError ? error.message : String(error?.message ?? error);
+      break;
+    }
+    const text = typeof out === 'string' ? out : String(out?.text ?? '');
+    const parsed = parseResearch(text);
+    if (parsed.error) {
+      stats.error = `parse:${parsed.error}`;
+      recordTrail(db, { seed_kind: seed.kind, seed_ref: seed.ref, round, conclusion: 'parse_error', note: parsed.error });
+      break;
+    }
+
+    if (!parsed.conclude && forced) {
+      recordTrail(db, {
+        seed_kind: seed.kind, seed_ref: seed.ref, round,
+        conclusion: 'no_conclusion_when_forced', note: clip(text, 600),
+      });
+      stats.conclusion = 'no_conclusion_when_forced';
+      stats.calls = callsUsed;
+      return stats;
+    }
+
+    if (parsed.conclude) {
+      stats.conclusion = String(parsed.conclude.type ?? 'NOTHING');
+      recordTrail(db, {
+        seed_kind: seed.kind, seed_ref: seed.ref, round,
+        question: parsed.conclude.question ?? null,
+        conclusion: stats.conclusion,
+        note: clip(JSON.stringify(parsed.conclude), 1200),
+      });
+      if (!dryRun) stats.cognition_id = applyConclusion(db, seed, parsed.conclude);
+      stats.calls = callsUsed;
+      return stats;
+    }
+
+    for (const call of parsed.calls) {
+      const tool = tools[call?.tool];
+      const args = call?.args ?? {};
+      if (!tool) {
+        recordTrail(db, { seed_kind: seed.kind, seed_ref: seed.ref, round, tool: String(call?.tool), args, hits: 0, note: 'unknown_tool' });
+        continue;
+      }
+      const result = tool(args);
+      stats.toolCalls += 1;
+      recordTrail(db, {
+        seed_kind: seed.kind, seed_ref: seed.ref, round, question: parsed.question,
+        tool: call.tool, args, hits: result.hits, note: clip(result.text, 800),
+      });
+      transcript.push(`CALL ${call.tool} ${JSON.stringify(args)}\nRESULT (${result.hits} hits)\n${result.text}`);
+    }
+  }
+
+  stats.calls = callsUsed;
+  if (!stats.conclusion || stats.conclusion === 'none') {
+    // Out of rounds: the honest answer is "nothing", recorded as such.
+    recordTrail(db, { seed_kind: seed.kind, seed_ref: seed.ref, round: rounds, conclusion: 'budget_exhausted' });
+    stats.conclusion = 'budget_exhausted';
+  }
+  return stats;
+}
+
+/** Turn a conclusion into a cognition row through the normal gate. */
+export function applyConclusion(db, seed, conclusion) {
+  const type = String(conclusion.type ?? 'NOTHING').toUpperCase();
+  if (type === 'NOTHING') {
+    recordStage(db, { episode_id: seed.ref, stage: 'research', signal: 'nothing', value: 0 });
+    return null;
+  }
+  const kind = String(conclusion.kind ?? (type === 'METHODOLOGY' ? 'methodology' : 'insight')).toLowerCase();
+  const maxChars = KIND_MAX_CHARS[kind] ?? 400;
+  const content = String(conclusion.content ?? '').replace(/\s+/g, ' ').trim();
+  if (content.length < 6) return null;
+  const candidate = {
+    kind,
+    scope: conclusion.scope === 'user' || conclusion.scope === 'machine' ? conclusion.scope : 'project',
+    confidence: Math.max(0, Math.min(1, Number(conclusion.confidence ?? 0.6))),
+    content: content.length > maxChars ? `${content.slice(0, maxChars - 1)}…` : content,
+    evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.map(String) : [],
+  };
+  // Boundary and counterexample are part of the claim, not decoration (review §1).
+  if (conclusion.boundary) candidate.boundary = String(conclusion.boundary).slice(0, 300);
+  if (conclusion.counterexample) candidate.counterexample = String(conclusion.counterexample).slice(0, 300);
+  const ep = seed.episode;
+  const res = applyCandidate(db, candidate, {
+    machine_id: ep?.machine_id ?? null,
+    project: ep?.project ?? conclusion.project ?? null,
+    episode_id: ep?.episode_id ?? null,
+  });
+  recordStage(db, {
+    episode_id: ep?.episode_id ?? null,
+    stage: 'research',
+    signal: `${type.toLowerCase()}:${res.action}`,
+    value: candidate.confidence,
+  });
+  return res.id ?? null;
+}
+
+/**
+ * One studying session: pick seeds, research them, report.
+ * Nightly calls this with a small seed count; `cli/research.mjs` can run it on demand.
+ */
+export async function runResearch(db, config, {
+  seeds: seedCount = config.researchSeedsPerRun, completeFn = complete, dryRun = false,
+  openPercent = config.researchOpenSampleRatio, day = new Date().toISOString().slice(0, 10),
+  log = () => {},
+} = {}) {
+  try { ensureEpisodeIndex(db); } catch { /* readonly store: skip */ }
+  const seeds = selectSeeds(db, { n: seedCount, openPercent, day });
+  const stats = { seeds: seeds.length, openSamples: 0, calls: 0, toolCalls: 0, conclusions: {}, errors: [], dryRun };
+  for (const seed of seeds) {
+    if (seed.kind === 'open_sample') stats.openSamples += 1;
+    if (dryRun) { log({ seed: seed.ref, kind: seed.kind, dryRun: true }); continue; }
+    const res = await researchSeed(db, config, seed, { completeFn });
+    stats.calls += res.calls;
+    stats.toolCalls += res.toolCalls;
+    stats.conclusions[res.conclusion] = (stats.conclusions[res.conclusion] ?? 0) + 1;
+    if (res.error) stats.errors.push({ seed: res.seed, error: res.error });
+    log({ seed: res.seed, kind: res.kind, conclusion: res.conclusion, cognition: res.cognition_id });
+  }
+  return stats;
+}

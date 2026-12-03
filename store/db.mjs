@@ -127,6 +127,25 @@ CREATE TABLE IF NOT EXISTS sessions_learned (
   notes           TEXT
 );
 
+-- Every research turn is kept: the question the model asked (its own words), the
+-- tool it chose, what came back, and the conclusion. Without this, "the associator
+-- works" is unfalsifiable (docs/08 §3.4).
+CREATE TABLE IF NOT EXISTS research_trail (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  at           INTEGER NOT NULL,
+  seed_kind    TEXT,
+  seed_ref     TEXT,
+  question     TEXT,
+  round        INTEGER NOT NULL DEFAULT 0,
+  tool         TEXT,
+  args         TEXT,
+  hits         INTEGER,
+  note         TEXT,
+  conclusion   TEXT,
+  cognition_id TEXT
+);
+CREATE INDEX IF NOT EXISTS research_trail_seed ON research_trail(seed_ref, at DESC);
+
 CREATE TABLE IF NOT EXISTS checkpoint (
   machine_id TEXT NOT NULL,
   project    TEXT NOT NULL,
@@ -143,8 +162,24 @@ export function openStore(dbPath, { readonly = false } = {}) {
   if (!readonly) {
     db.exec(SCHEMA);
     db.exec(EPISODE_FTS_DDL);
+    migrate(db);
   }
   return db;
+}
+
+/**
+ * In-place migrations for columns added after a table shipped.
+ *
+ * learn_state answers the review's §4: a session whose episodes are all "observed"
+ * is not necessarily "understood". Four states, set at write time:
+ *   understood - the model produced candidates, or explicitly said NONE on full input
+ *   partial    - part of the input was refused by the provider (blockedChunks > 0)
+ *   blocked    - the provider refused everything; nothing was learned
+ *   empty      - nothing observable (all turns were empty/aborted)
+ */
+function migrate(db) {
+  const cols = db.prepare('SELECT name FROM pragma_table_info(?)').all('sessions_learned').map((r) => r.name);
+  if (!cols.includes('learn_state')) db.exec("ALTER TABLE sessions_learned ADD COLUMN learn_state TEXT");
 }
 
 export function getMeta(db, key, fallback = null) {
@@ -361,19 +396,21 @@ export function getSessionLearned(db, sessionId) {
 }
 
 export function markSessionLearned(db, {
-  session_id, machine_id, project, learned_until, episodes_learned, digest_mode = null, notes = null,
+  session_id, machine_id, project, learned_until, episodes_learned, digest_mode = null,
+  notes = null, learn_state = 'understood',
 }) {
   db.prepare(
     `INSERT INTO sessions_learned(session_id, machine_id, project, learned_until,
-       episodes_learned, learned_at, digest_mode, notes)
-     VALUES(?,?,?,?,?,?,?,?)
+       episodes_learned, learned_at, digest_mode, notes, learn_state)
+     VALUES(?,?,?,?,?,?,?,?,?)
      ON CONFLICT(session_id) DO UPDATE SET
        learned_until = MAX(sessions_learned.learned_until, excluded.learned_until),
        episodes_learned = sessions_learned.episodes_learned + excluded.episodes_learned,
        learned_at = excluded.learned_at,
        digest_mode = excluded.digest_mode,
-       notes = excluded.notes`,
-  ).run(session_id, machine_id, project, learned_until, episodes_learned, Date.now(), digest_mode, notes);
+       notes = excluded.notes,
+       learn_state = excluded.learn_state`,
+  ).run(session_id, machine_id, project, learned_until, episodes_learned, Date.now(), digest_mode, notes, learn_state);
 }
 
 // ─────────────────────── episode text index (docs/08 §3.1) ───────────────────────
@@ -430,4 +467,40 @@ export function searchEpisodes(db, query, { limit = 10, project = null } = {}) {
       ORDER BY score LIMIT ?`,
   ).all(expr, project, project, limit);
   return rows;
+}
+
+
+// ────────────────────────────── research trail (docs/08 §3.4) ──────────────────────────────
+
+export function recordTrail(db, {
+  seed_kind = null, seed_ref = null, question = null, round = 0,
+  tool = null, args = null, hits = null, note = null, conclusion = null, cognition_id = null,
+}) {
+  db.prepare(
+    `INSERT INTO research_trail(at, seed_kind, seed_ref, question, round, tool, args, hits, note, conclusion, cognition_id)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(Date.now(), seed_kind, seed_ref, question, round, tool,
+    args == null ? null : JSON.stringify(args), hits, note, conclusion, cognition_id);
+}
+
+export function listTrail(db, { seedRef = null, limit = 200 } = {}) {
+  return seedRef
+    ? db.prepare('SELECT * FROM research_trail WHERE seed_ref = ? ORDER BY id ASC LIMIT ?').all(seedRef, limit)
+    : db.prepare('SELECT * FROM research_trail ORDER BY id DESC LIMIT ?').all(limit);
+}
+
+/** Coverage vs comprehension (review §4): the four learning states, counted. */
+export function learnStateCounts(db) {
+  return db.prepare(
+    'SELECT COALESCE(learn_state, ?) AS state, COUNT(*) AS n, SUM(episodes_learned) AS episodes FROM sessions_learned GROUP BY state',
+  ).all('unknown');
+}
+
+
+export function getCognitionById(db, id) {
+  return db.prepare(
+    `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
+            confidence, revision, counterexamples, retired_reason
+       FROM cognition WHERE id = ?`,
+  ).get(String(id)) ?? null;
 }

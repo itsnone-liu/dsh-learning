@@ -175,3 +175,47 @@ backfill 之后立刻跑了一次真实 nightly（走新的 session 单位路径
 - `[active/env_fact 0.95]` 项目在 `/root/dsh-ws/dsh-learning`，同名目录 `/root/dsh-learning` 是另一个东西
 
 即"写代码 → 第二天凌晨自动学会"这条链子闭合了，延迟不到 6 小时。当前库状态：**42 个学习单位 / 635 episode / 25 条认知（active 13、candidate 12）**，active 字符 2,387 / 120,000。
+
+---
+
+## 8. 2026-12-03c · P2-2 研究者循环首跑
+
+### 8.1 结构
+
+```
+seed(显著性/开放抽样) → [PLAN] 模型自选 1–3 个工具调用 → [TOOLS] 确定性执行
+                      → 再一轮 PLAN（可选）→ [CONCLUDE] 强制结论：NOTHING / NEW_COGMENT / METHODOLOGY
+```
+
+工具面（只读）：`ep.search` `ep.get` `cog.search` `cog.get` `sess.digest` `pattern.repeats` `stats`。
+预算：种子 6/晚、每种子 ≤3 次模型调用（2 轮 + 1 次强制结论）、≤6 次工具调用、证据 ≤6K 字符。
+
+### 8.2 实测（8 个种子，真模型）
+
+```
+结论    ：NEW_COGMENT 7（其中 1 条 insight 直接 active，证据跨 5 个 session）/ NOTHING 1
+调用    ：24 次模型调用 / 48 次工具调用 / ≈60 秒
+留痕    ：research_trail 77 行（每条问题、每次调用、每个结论都在）
+认知    ：25 → 32 条（active 14 / candidate 18），新增 insight 类型首次入库
+```
+
+**它自己守住了纪律**，摘一条 trail 原文：
+
+> "Searched for the opposite outcome (a hand-written protocol that failed without an SDK
+> cross-check) … found none in the store — `cog.search` for MCP/protocol returned 0 hits,
+> **so this rests on a single session and is stated as procedure, not insight**."
+
+以及一条 active insight（跨 5 个 session，未经任何人工审批）：
+
+> 在 thesis-reviser2 中，**逐章独立生成**（提示词只带标题和单位）会结构性地产生跨章矛盾
+> （样本量 213 vs 163、摘要声称中介/调节而正文没有、结论倒 U 型而数据单调下降）；
+> 真正修好的是**共享事实底稿 + 回归检查器**，不是更好的提示词。
+> 边界：适用于必须跨章一致的生成；单遍生成或章节确实独立时不适用。
+
+### 8.3 首跑发现的两个问题（已修）
+
+1. **不强制结论 = 全部 `budget_exhausted`**：第一版只给 2 轮探索，模型会一直检索不收敛，
+   三个种子全废且日志里与解析失败无法区分。现在轮次用完后追加一次**强制结论**轮
+   （明确要求"从已有证据必须给结论，NOTHING 也是合格答案"）。
+2. **开放抽样配额被失败种子吃光**：现在失败种子有上限（`n - openQuota`），
+   剩余名额由开放样本补满；否则"只从失败中学习"会以代码方式固化下来。

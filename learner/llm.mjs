@@ -57,6 +57,15 @@ export function isContentBlocked(error) {
   return String(error.body ?? '').includes('data_inspection_failed');
 }
 
+/**
+ * Copy a config with one task tier applied. Every call site names its tier so the
+ * model choice is visible at the point of use, not buried in a global.
+ */
+export function withModel(cfg, tier) {
+  const model = cfg.models?.[tier];
+  return model ? { ...cfg, model } : cfg;
+}
+
 export class LlmError extends Error {
   constructor(message, { status = 0, body = '' } = {}) {
     super(message);

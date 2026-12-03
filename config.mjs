@@ -56,6 +56,15 @@ export const config = {
     // Resolution order is documented in learner/llm.mjs.
     baseURL: process.env.DSH_LEARNING_BASE_URL || 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
     model: process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+    // Per-task tiers (review 2026-12-03-2 §3): cheap Flash for extraction and
+    // compression, the strong model only where reasoning actually pays — cross-episode
+    // association and abstraction. Costs stay where the intelligence is needed.
+    models: {
+      extract: process.env.DSH_LEARNING_MODEL_EXTRACT || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+      digest: process.env.DSH_LEARNING_MODEL_DIGEST || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+      research: process.env.DSH_LEARNING_MODEL_RESEARCH || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+      reflect: process.env.DSH_LEARNING_MODEL_REFLECT || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+    },
     apiKey: process.env.DSH_LEARNING_API_KEY || '',
     apiKeyEnvCandidates: (process.env.DSH_LEARNING_KEY_ENVS || 'TOKENPLAN_API_KEY,DASHSCOPE_TOKENPLAN_API_KEY,DASHSCOPE_API_KEY').split(','),
     timeoutMs: int('DSH_LEARNING_LLM_TIMEOUT_MS', 120000),
@@ -77,6 +86,14 @@ export const config = {
   unitNoteChars: int('DSH_LEARNING_UNIT_NOTE_CHARS', 900),
   unitMaxDepth: int('DSH_LEARNING_UNIT_MAX_DEPTH', 3),
   sessionUnitsPerRun: int('DSH_LEARNING_UNITS_PER_RUN', 6),
+
+  // Researcher loop (docs/08 §3): bounded, and the bound is the only reason a
+  // "free" research loop cannot spend a night exploring forever.
+  researchSeedsPerRun: int('DSH_LEARNING_RESEARCH_SEEDS', 6),
+  researchRounds: int('DSH_LEARNING_RESEARCH_ROUNDS', 2),
+  researchCallsPerSeed: int('DSH_LEARNING_RESEARCH_CALLS', 6),
+  researchEvidenceChars: int('DSH_LEARNING_RESEARCH_EVIDENCE', 6000),
+  researchOpenSampleRatio: int('DSH_LEARNING_RESEARCH_OPEN_PCT', 40),
 
   // Capacity governance for cognition rows (mirrors the diagnosis: a store that
   // only grows is worse than no store).

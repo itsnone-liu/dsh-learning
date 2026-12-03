@@ -9,6 +9,16 @@
  */
 
 export const KINDS = new Set(['env_fact', 'procedure', 'preference', 'lesson', 'hypothesis']);
+
+/**
+ * Abstract kinds are produced by the researcher loop only (docs/08 §4). They carry a
+ * longer body because a generalisation needs its boundary and its counterexample —
+ * 300 chars cannot hold "this holds here, not there, and here is the case that broke
+ * the earlier version".
+ */
+export const ABSTRACT_KINDS = new Set(['insight', 'methodology']);
+export const ALL_KINDS = new Set([...KINDS, ...ABSTRACT_KINDS]);
+export const KIND_MAX_CHARS = { insight: 800, methodology: 1200 };
 export const SCOPES = new Set(['machine', 'project', 'user']);
 export const OPS = new Set(['ADD', 'EDIT', 'MERGE', 'RETIRE']);
 
@@ -40,6 +50,33 @@ export function parseEvidence(raw) {
  * Parse observer output.
  * @returns {{candidates: object[], none: boolean, rejected: object[]}}
  */
+/**
+ * Parse the researcher loop's turn. The contract is strict JSON in one of two shapes:
+ *   {"question": "...", "calls": [{"tool": "ep.search", "args": {...}}]}
+ *   {"conclude": {"type": "NEW_COGMENT|METHODOLOGY|REFINE|NOTHING", ...}}
+ * A fenced block is tolerated; anything else returns {error} rather than guessing —
+ * a misparsed research turn would silently produce knowledge nobody asked for.
+ */
+export function parseResearch(text) {
+  const raw = String(text ?? '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const body = (fenced ? fenced[1] : raw).trim();
+  let obj;
+  try {
+    obj = JSON.parse(body);
+  } catch {
+    // Tolerate one leading sentence before the JSON object.
+    const start = body.indexOf('{');
+    if (start === -1) return { error: 'not_json' };
+    try { obj = JSON.parse(body.slice(start)); } catch { return { error: 'bad_json' }; }
+  }
+  if (obj && typeof obj === 'object' && obj.conclude) return { conclude: obj.conclude };
+  if (obj && Array.isArray(obj.calls)) {
+    return { question: String(obj.question ?? '').slice(0, 300), calls: obj.calls.slice(0, 3) };
+  }
+  return { error: 'unknown_shape' };
+}
+
 export function parseObserver(text, { maxContentChars = 400 } = {}) {
   const lines = splitLines(text);
   if (lines.length === 1 && /^NONE\b/i.test(lines[0])) return { candidates: [], none: true, rejected: [] };

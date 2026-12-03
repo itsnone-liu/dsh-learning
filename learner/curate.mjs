@@ -33,7 +33,9 @@ export function cognitionId({ kind, scope, machine_id = '', project = '', conten
  * Decide the initial status for a candidate.
  * @returns {{status: 'candidate'|'active', reason: string}}
  */
-export function initialStatus(candidate, { verifiedEvidence = 0, distinctSessions = 1 } = {}) {
+export function initialStatus(candidate, {
+  verifiedEvidence = 0, distinctSessions = 1, distinctProjects = 0,
+} = {}) {
   if (!candidate.evidence?.length) return { status: 'candidate', reason: 'no_evidence' };
   if (candidate.kind === 'hypothesis') return { status: 'candidate', reason: 'hypothesis_never_auto' };
   if (candidate.confidence < 0.5) return { status: 'candidate', reason: 'low_confidence' };
@@ -55,6 +57,23 @@ export function initialStatus(candidate, { verifiedEvidence = 0, distinctSession
   }
   if (candidate.kind === 'lesson' && candidate.confidence >= 0.8) {
     return { status: 'active', reason: 'lesson_confident' };
+  }
+  // Abstract kinds (docs/08 §4, user decision 2026-12-03): no human gate — the
+  // evidence span is the gate. Two sessions for an insight, three sessions or two
+  // projects for a methodology. The review's warning is honoured where it belongs:
+  // this is a MINIMUM, and the researcher prompt must also carry the boundary and a
+  // counterexample it looked for (see learner/research.mjs), not just a count.
+  if (candidate.kind === 'insight') {
+    if (candidate.confidence < 0.5) return { status: 'candidate', reason: 'low_confidence' };
+    return distinctSessions >= 2
+      ? { status: 'active', reason: 'insight_two_sessions' }
+      : { status: 'candidate', reason: 'insight_needs_two_sessions' };
+  }
+  if (candidate.kind === 'methodology') {
+    if (candidate.confidence < 0.5) return { status: 'candidate', reason: 'low_confidence' };
+    return (distinctSessions >= 3 || distinctProjects >= 2)
+      ? { status: 'active', reason: 'methodology_cross_session' }
+      : { status: 'candidate', reason: 'methodology_needs_cross_project' };
   }
   return { status: 'candidate', reason: 'below_threshold' };
 }
@@ -134,8 +153,15 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
       excludeEpisode: ctx.episode_id ?? null,
     })
     : 0;
-  const distinctSessions = new Set((candidate.evidence ?? []).map((r) => String(r).split(':')[0])).size;
-  const decision = initialStatus(candidate, { verifiedEvidence, distinctSessions });
+  const evidenceSessions = [...new Set((candidate.evidence ?? []).map((r) => String(r).split(':')[0]))];
+  const distinctSessions = evidenceSessions.length;
+  const distinctProjects = evidenceSessions.length
+    ? db.prepare(
+      `SELECT COUNT(DISTINCT project) AS c FROM episode
+        WHERE session_id IN (${evidenceSessions.map(() => '?').join(',')})`,
+    ).get(...evidenceSessions).c
+    : 0;
+  const decision = initialStatus(candidate, { verifiedEvidence, distinctSessions, distinctProjects });
 
   const id = cognitionId({
     kind: candidate.kind,
@@ -150,6 +176,14 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
     return { action: 'reinforced', id, reason: 'exact_duplicate' };
   }
 
+  // Boundary and counterexample are part of the claim (review 2026-12-03-2 §1): a
+  // generalisation without "where it stops" and "what I looked for that could break
+  // it" is advice. Stored with the row so a later reader can judge it.
+  const counterexamples = [
+    candidate.counterexample ? `counterexample: ${candidate.counterexample}` : '',
+    candidate.boundary ? `boundary: ${candidate.boundary}` : '',
+  ].filter(Boolean).join('; ');
+
   insertCognition(db, {
     id,
     kind: candidate.kind,
@@ -158,6 +192,7 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
     project: candidate.scope === 'project' ? project ?? null : null,
     content: candidate.content,
     evidence_refs: JSON.stringify(candidate.evidence),
+    counterexamples: counterexamples || null,
     status: decision.status,
     confidence: candidate.confidence,
   });

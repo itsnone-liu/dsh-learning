@@ -187,3 +187,20 @@ seed ──▶ [PLAN]  模型输出 1–3 个研究方向(自由文本) + 每个
 - §7 的注入 A/B 仍然保留，但**生产注入无限期推迟**，Phase 2 的全部验收在隔离 profile 内完成。
 - 「人工确认」从流程里删除后，**汇报质量就是安全网**：§4 的汇报字段必须足以让人独立判断真假，否则等于没有监督。
 
+
+---
+
+## 10. 第二次审阅（2026-12-03-2）的四点修正与落地
+
+| 审阅意见 | 落地方式 | 代码位置 |
+|---|---|---|
+| ① 证据数量 ≠ 认知正确性 | 计数只作为**最低门槛**；研究者提示词强制"提出任何泛化前先找反例"，并把 `boundary`（适用边界）与 `counterexample`（找过什么反例）**写进认知行**（`cognition.counterexamples`），人可据此判真假 | `learner/research.mjs` `applyConclusion`、`learner/curate.mjs` |
+| ② 不能只从失败中学习 | 种子配额里**预留开放式抽样**（默认 40%）对成功工作取样；失败种子有上限，剩余名额由开放样本补满。抽样用日期哈希，可复现、不重复 | `learner/research.mjs` `selectSeeds` |
+| ③ 不同任务用不同模型 | `llm.models = {extract, digest, research, reflect}` 四档，按调用点命名；默认都是 Flash，可用 `DSH_LEARNING_MODEL_RESEARCH` 单独把"关联/抽象"换成强模型 | `config.mjs`、`learner/llm.mjs` `withModel` |
+| ④ 覆盖率 ≠ 学习完成率 | `sessions_learned.learn_state` 四态：`understood` / `partial`（部分被审核拒绝）/ `blocked`（全被拒）/ `empty`；`learnStateCounts()` 可随时对账 | `store/db.mjs` |
+
+### 仍未做（明确记账）
+
+- 🔴 **脱敏未执行**：本仓库当前是 public，`docs/06/07` 仍含真实路径、机器指纹、业务项目名、凭据位置。计划（用户已选方案 3）：主库回 private + 另建脱敏公开镜像 + 审计**全部 git 历史**（不只是 HEAD）。**在它完成前，不应再把含证据类内容的提交推上去。**
+- `learn_state` 已建表但 nightly 尚未写入（下一次接）。
+- `reflect`（周级认知体系反思）只有模型档位，没有调度器。
