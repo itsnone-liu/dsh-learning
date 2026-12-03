@@ -187,3 +187,13 @@ test('a seed already researched recently is not picked again', () => {
   const second = selectSeeds(db, { n: 3, openPercent: 0, day: '2026-12-03' });
   assert.ok(!second.some((s) => s.ref === first[0].ref), 'researched seed must be skipped');
 });
+
+test('the night always includes a seed from a non-dominant project', () => {
+  const db = mk();
+  for (let i = 0; i < 10; i += 1) upsertEpisode(db, ep(i, { session: `big${i}`, project: 'big-project' }));
+  for (let i = 0; i < 3; i += 1) upsertEpisode(db, ep(i, { session: `small${i}`, project: 'small-project' }));
+  const seeds = selectSeeds(db, { n: 5, openPercent: 0, day: '2026-12-03', foreignSeeds: 1 });
+  assert.ok(seeds.some((s) => s.episode.project === 'small-project'), 'need a foreign-project seed');
+  const none = selectSeeds(db, { n: 5, openPercent: 0, day: '2026-12-03', foreignSeeds: 0 });
+  assert.ok(!none.some((s) => s.kind === 'cross_project'));
+});

@@ -323,3 +323,22 @@ understood    6 个会话 / 488 episode   （读出了被引用的知识）
 顺带修的两件事：`enable_thinking` 现在只在 DashScope 端点上发送（发给 OpenAI 兼容端点会 400），
 请求体支持 `DSH_LEARNING_EXTRA_BODY` 注入任意厂商参数；`--redo` 可忽略 14 天跳过名单，
 用于同一批种子上做模型 A/B。
+
+### 9.6 跨项目种子配额（2026-12-03，用户批准）
+
+库里 560/622 episode 属于 stock-selector-v2。研究者的 Q2（跨任务识别同一问题）要动，
+前提是**证据必须来自不同项目**——这是材料问题，不是模型问题。所以 nightly 现在保证：
+
+- 每晚至少 `DSH_LEARNING_RESEARCH_FOREIGN`（默认 1）个种子来自**非主导项目**；
+- 实现方式是从非主导项目里取最近、attempts 最长的一条，**替换**掉一个失败类种子（不扩大批次）；
+- 种子 kind 记为 `cross_project`，在 trail 里可直接统计来源分布。
+
+实测（`n=6, foreignSeeds=2`）：
+```
+repeated_failure:stock-selector-v2  unexplained_failure:stock-selector-v2
+cross_project:dsh-ws  cross_project:dsh-ws
+open_sample:stock-selector-v2  open_sample:stock-selector-v2
+```
+
+同时 nightly 的采集根目录改为**多根**：`sessionsRoot + archiveRoot + DSH_LEARNING_EXTRA_ROOTS`，
+这样别的 DSH home（或别的机器 rsync 过来的会话）可以用同一套代码当材料，不用改一行采集逻辑。

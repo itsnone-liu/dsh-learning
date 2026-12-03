@@ -37,7 +37,7 @@ const clip = (s, n) => {
  */
 export function selectSeeds(db, {
   n = 6, openPercent = 40, windowDays = 30, day = new Date().toISOString().slice(0, 10),
-  respectHistory = true,
+  respectHistory = true, foreignSeeds = 1,
 } = {}) {
   const since = Date.now() - windowDays * 86_400_000;
   const seeds = [];
@@ -99,6 +99,33 @@ export function selectSeeds(db, {
     .sort((a, b) => a.k - b.k);
   // The quota is a floor, not a ceiling: if failures were scarce, ordinary work fills
   // the rest of the night rather than leaving the budget unused.
+  // Project diversity quota: at least `foreignSeeds` seeds from a project that is
+  // not the dominant one. The store is ~90% one project today, so without this the
+  // researcher can never accumulate the cross-project evidence an insight or a
+  // methodology needs — it is a materials problem, not a model problem.
+  if (foreignSeeds > 0) {
+    const dominant = db.prepare(
+      `SELECT project, COUNT(*) n FROM episode WHERE started_at >= ? GROUP BY project ORDER BY n DESC LIMIT 1`,
+    ).get(since);
+    const have = seeds.filter((s) => s.episode && s.episode.project !== dominant?.project).length;
+    if (have < foreignSeeds) {
+      const foreign = db.prepare(
+        `SELECT * FROM episode WHERE started_at >= ? AND project != ?
+          ORDER BY length(attempts) DESC LIMIT 50`,
+      ).all(since, dominant?.project ?? '');
+      for (const ep of foreign) {
+        if (seeds.filter((s) => s.episode && s.episode.project !== dominant?.project).length >= foreignSeeds) break;
+        if (seen.has(ep.episode_id) || researched.has(ep.episode_id)) continue;
+        // Swap out the last failure-derived seed rather than growing the batch.
+        const victim = seeds.findLastIndex((s) => s.kind.includes('failure'));
+        if (victim === -1) break;
+        seen.delete(seeds[victim].ref);
+        seeds.splice(victim, 1);
+        push({ kind: 'cross_project', ref: ep.episode_id, episode: ep, weight: 1 });
+      }
+    }
+  }
+
   const openTarget = Math.max(openQuota, n - seeds.length);
   let open = 0;
   for (const { ep } of ranked) {
@@ -362,10 +389,10 @@ export function applyConclusion(db, seed, conclusion) {
 export async function runResearch(db, config, {
   seeds: seedCount = config.researchSeedsPerRun, completeFn = complete, dryRun = false,
   openPercent = config.researchOpenSampleRatio, day = new Date().toISOString().slice(0, 10),
-  respectHistory = true, log = () => {},
+  respectHistory = true, foreignSeeds = config.researchForeignSeeds, log = () => {},
 } = {}) {
   try { ensureEpisodeIndex(db); } catch { /* readonly store: skip */ }
-  const seeds = selectSeeds(db, { n: seedCount, openPercent, day, respectHistory });
+  const seeds = selectSeeds(db, { n: seedCount, openPercent, day, respectHistory, foreignSeeds });
   const stats = { seeds: seeds.length, openSamples: 0, calls: 0, toolCalls: 0, conclusions: {}, errors: [], dryRun };
   for (const seed of seeds) {
     if (seed.kind === 'open_sample') stats.openSamples += 1;

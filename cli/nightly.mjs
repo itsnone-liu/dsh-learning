@@ -33,7 +33,8 @@ if (isPaused()) {
 }
 
 const db = openStore(config.dbPath);
-const roots = [config.sessionsRoot, config.archiveRoot].filter((r) => r && existsSync(r));
+const roots = [config.sessionsRoot, config.archiveRoot, ...config.extraSessionRoots]
+  .filter((r) => r && existsSync(r));
 if (roots.length === 0) {
   log({ event: 'error', error: 'no_session_roots' });
   process.exit(1);

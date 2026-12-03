@@ -31,6 +31,10 @@ export const config = {
   dshHome: process.env.DSH_HOME || join(homedir(), '.dsh'),
   sessionsRoot: process.env.DSH_LEARNING_SESSIONS || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions'),
   archiveRoot: process.env.DSH_LEARNING_ARCHIVE || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions-archive'),
+  // Additional session roots (other DSH homes, another machine's rsynced store).
+  // Comma-separated; every root is collected with the same code path.
+  extraSessionRoots: (process.env.DSH_LEARNING_EXTRA_ROOTS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean),
 
   // Per-run budgets: a run that hits either limit stops cleanly and the next run
   // continues from the checkpoint.
@@ -103,6 +107,10 @@ export const config = {
   researchCallsPerSeed: int('DSH_LEARNING_RESEARCH_CALLS', 6),
   researchEvidenceChars: int('DSH_LEARNING_RESEARCH_EVIDENCE', 6000),
   researchOpenSampleRatio: int('DSH_LEARNING_RESEARCH_OPEN_PCT', 40),
+  // At least this many seeds per night must come from a project that is NOT the
+  // dominant one. Without it the store is 90% one project and cross-project
+  // evidence (the only way `methodology` can ever be earned) never accumulates.
+  researchForeignSeeds: int('DSH_LEARNING_RESEARCH_FOREIGN', 1),
 
   // Capacity governance for cognition rows (mirrors the diagnosis: a store that
   // only grows is worse than no store).
