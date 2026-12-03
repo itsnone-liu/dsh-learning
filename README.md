@@ -1,10 +1,10 @@
 # DSH-Learning
 
 对应方案：`DSH-Learning：常驻 Agent 自主学习开发方案 v0.1`（2026-12-03）。
-**Phase 0 文档已完成；Phase 1 确定性内核已上线（影子模式）**：每日 04:40 由 cron 跑，采集真实工作轨迹 → 提取候选认知 → 只记录"会注入什么"，绝不注入生产会话。
+**Phase 0 文档已完成；Phase 1 确定性内核已上线（影子模式）；P2-0 学习单位已改为 session**：每日 04:40 由 cron 跑，采集真实工作轨迹 → **按会话**学候选认知 → 只记录"会注入什么"，绝不注入生产会话。
 
 ```bash
-node --test tests/*.test.mjs     # 35 个用例
+node --test tests/*.test.mjs     # 52 个用例
 bin/dsh-learning nightly         # 采集+影子召回+按 session 学习+晋升+容量治理
 bin/dsh-learning backfill --budget 240   # 一次性消化历史积压（session 单位，可重入）
 bin/dsh-learning status          # 五环节指标与"重复无效探索"基线

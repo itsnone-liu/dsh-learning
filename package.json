@@ -1,6 +1,6 @@
 {
   "name": "dsh-learning",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Low-frequency offline learning for DSH: collect real work traces, extract durable experience, recall it in shadow mode.",

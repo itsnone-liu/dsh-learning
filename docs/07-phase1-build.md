@@ -21,7 +21,7 @@
 | 评估报告 | `cli/report.mjs` | ✅ 五环节 + 重复无效探索基线 |
 | 调度 | `bin/dsh-learning` + cron | ✅ flock 单实例、PAUSE 开关、空环境可用 |
 
-测试：**35 个用例全绿**（`node --test tests/*.test.mjs`），覆盖多帧解码、CJK 召回、脱敏、幂等、作用域硬边界、解析容错、循环验证、容量退役、影子召回。
+测试：**52 个用例全绿**（`node --test tests/*.test.mjs`），覆盖多帧解码、CJK 召回、脱敏、幂等、作用域硬边界、解析容错、循环验证、容量退役、影子召回、session 打包与水位线、内容审核二分 salvage。
 
 ---
 
@@ -157,3 +157,21 @@ bin/dsh-learning pause|resume     # 暂停/恢复（PAUSE 文件，秒级生效�
 1. **审核不可用通道的内容永远学不到**（不是我们的 bug，是模型侧的墙）：需要本地模型做兜底，或用"结构摘要"绕开原文。
 2. **NONE 率 34/39**：会话级判断明显更保守。这是设计意图（宁可漏，不可编），但也意味着"每天上下班"的真实工作大多是重复劳动 —— 与"重复无效探索"基线一致。
 3. **L1 笔记质量未抽检**：本次只核了最终候选（11 条都对照证据看过）；35 条 L1 笔记没有逐条评审。
+
+### 7.6 跑完之后的增量验证（同日 21:0x）
+
+backfill 之后立刻跑了一次真实 nightly（走新的 session 单位路径）：
+
+```
+采集    ：40 文件，inserted 0（幂等）
+观察    ：5 个新 session / 7 次调用 / 4 NONE / 3 候选入库 / 1 个会话走 chunked
+容量    ：retired 0，overBy 0
+```
+
+**它当晚就学到了当天的工作**——三个新 active 认知全部来自今天这一轮：
+
+- `[active/lesson 0.8]` `bin/dsh-learning` 在 `set -u` 下崩在 `NODE_BIN`（解析在 `case` 之后、`status` 分支先 exec）
+- `[active/env_fact 0.9]` dsh-learning 的 remote 是私有仓库 `itsnone-liu/dsh-learning`，token 在 `/root/.git-credentials`
+- `[active/env_fact 0.95]` 项目在 `/root/dsh-ws/dsh-learning`，同名目录 `/root/dsh-learning` 是另一个东西
+
+即"写代码 → 第二天凌晨自动学会"这条链子闭合了，延迟不到 6 小时。当前库状态：**42 个学习单位 / 635 episode / 25 条认知（active 13、candidate 12）**，active 字符 2,387 / 120,000。
