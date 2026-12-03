@@ -4,7 +4,7 @@
 **Phase 0 文档已完成；Phase 1 确定性内核已上线（影子模式）**：每日 04:40 由 cron 跑，采集真实工作轨迹 → 提取候选认知 → 只记录"会注入什么"，绝不注入生产会话。
 
 ```bash
-node --test tests/*.test.mjs     # 31 个用例
+node --test tests/*.test.mjs     # 35 个用例
 bin/dsh-learning nightly         # 采集+影子召回+观察+晋升+容量治理
 bin/dsh-learning status          # 五环节指标与"重复无效探索"基线
 bin/dsh-learning pause|resume    # 秒级暂停

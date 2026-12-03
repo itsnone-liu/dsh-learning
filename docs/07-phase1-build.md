@@ -20,7 +20,7 @@
 | 评估报告 | `cli/report.mjs` | ✅ 五环节 + 重复无效探索基线 |
 | 调度 | `bin/dsh-learning` + cron | ✅ flock 单实例、PAUSE 开关、空环境可用 |
 
-测试：**31 个用例全绿**（`node --test tests/*.test.mjs`），覆盖多帧解码、CJK 召回、脱敏、幂等、作用域硬边界、解析容错、循环验证、容量退役、影子召回。
+测试：**35 个用例全绿**（`node --test tests/*.test.mjs`），覆盖多帧解码、CJK 召回、脱敏、幂等、作用域硬边界、解析容错、循环验证、容量退役、影子召回。
 
 ---
 
@@ -52,13 +52,14 @@
 
 ---
 
-## 3. 施工中真实踩到并修掉的 5 个坑
+## 3. 施工中真实踩到并修掉的 6 个坑
 
 1. **多帧 zstd 静默截断**：`node:zlib.zstdDecompressSync` 与 python `zstandard.decompress()` 都只解第一帧，9384 行的日志读成 216 字节且**不报错**。现在 CLI 优先 + 切帧兜底 + "解出来太短就抛错"。
 2. **推理模型吃掉全部输出预算**：`deepseek-v4.1-flash` 在 3349 字符提示下把 900 token 全用在 `reasoning_content`，返回空 `content` 且 `finish_reason=length`。而"空"与"没什么可学"无法区分 → 会静默丢样本。现在请求带 `enable_thinking:false`（实测 reasoning=0，直接作答），空响应按失败处理并留待下轮重试。
 3. **循环验证**：env_fact 升 active 靠"后续 episode 里出现过同一路径"，但候选自己的来源 episode 也在库里 → 每条事实自证。现在验证必须**严格晚于**来源 episode 结束时间，且有专门测试。
 4. **callId 未记录**导致工具结果无法与调用配对（`?` 尝试、假"重复调用"）。现在按 `callId` 精确配对，无 callId 的退化日志单独标 `unattributed`。
 5. **cron 空环境找不到 node**：`exec: node: not found`（nvm 不在 cron PATH 里）。现在显式解析 node 路径，并用 `env -i` 复现验证整条链路。
+6. **修 5 时把 `status` 打断了**：为了让 `status`/`pause`/`resume` 走 `case` 分支，`NODE_BIN` 的解析被留在 `case` 之后，而 `status` 分支在 `set -u` 下先 `exec "$NODE_BIN"` → `NODE_BIN: unbound variable`。只有 `status` 坏、`nightly` 不坏，所以 cron 一路正常、人查状态才发现。现在解析上移到任何 `exec` 之前，且 `pause`/`resume` 仍可在无 node 时工作，`status` 不抢 flock（跑批中也能查）。
 
 ---
 
