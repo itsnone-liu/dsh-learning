@@ -512,3 +512,65 @@ r2 NOTHING
 
 每晚：1 次主题分组调用 + 1 次主题研究（`DSH_LEARNING_TOPICS_PER_RUN`），
 成本约 3–4 次 pro 调用，不挤占 session 单位与种子研究的预算。
+
+---
+
+## 13. 2026-12-03h · 工作经验的可读化与归纳
+
+### 13.1 用户的问题
+
+"方法论不是那么快能出来的，但是工作经验还是能总结的吧。"
+
+能。而且这正是当前存量最多的东西。为此加了两个东西：`digest`（可读报告）和
+`curate`（经验归纳）。
+
+### 13.2 digest：把库变成人能读的经验清单
+
+`bin/dsh-learning digest` 输出按 `机器 → 项目 → 类型` 分层的 Markdown，
+并把**工作经验**（procedure / lesson / preference）与**环境事实**（env_fact）分开——
+前者会积累，后者会过期，混在一起读不出价值。
+
+当前（2026-12-03，两台机器全部会话）：
+
+```
+78 条有效知识：工作经验 46 条（流程 21 / 教训 19 / 偏好 6）
+              环境事实 30 条、跨会话认知 2 条、方法论 0 条
+```
+
+原文示例（芒种 · AI-Teaching-Assistant）：
+
+> 视频分段出题流程：读 `...\audio\timing_<seg>.json`（texts/starts/ends/total）与
+> `...\runs\<seg>\topic-<seg>.md`，用 structured_output 产出单题（含 seg/sent_no/qtype/answer_index），
+> 写入 `...\runs\_quiz\<seg>.json`；sent_no 取 total*0.4–0.6 中间句；
+> 校验用 pwsh `[IO.File]::ReadAllBytes` 查 BOM、`ConvertFrom-Json -Encoding UTF8` 验 JSON。
+
+这就是"工作经验"，而且是**本机永远学不到**的那一类。
+
+### 13.3 curate：把八条同义复述并成一条
+
+问题：芒种产出了 **8 条"随堂测验题生成流程"**——同一件事、不同措辞。
+确定性去重救不了：路径/数字归一化后它们的 bigram 相似度只有 0.25，
+任何阈值要么漏掉它们，要么把真正不同的流程也并了。
+
+所以改成**模型提方案、代码执行**：
+
+- 模型只允许**合并已有条目**，不许引入任何没有条目支撑的事实；
+- 合并后的正文必须保留任意一条里的具体细节（路径、参数、校验步骤）；
+- 确定性护栏拒绝：`drop` 为空、`keep` 不存在、正文为空或超长；
+- 证据取并集，revision+1，被并条目 `status=retired, retired_reason=merged_into:<id>`。
+
+实测（`bin/dsh-learning curate --all --apply`）：
+
+```
+AI-Teaching-Assistant · procedure  21 → 14   （3 次合并覆盖 8 行）
+stock-selector-v2      · procedure   6 → 5
+stock-selector-v2      · lesson     13 → 12
+全库                                  88 → 78 条（10 条并入）
+```
+
+### 13.4 目前经验的结构性短板
+
+1. **偏好只有 6 条**：系统很会学"这个项目怎么做事"，不太会学"这个人喜欢怎样被配合"。
+   后者需要更多跨会话的用户原话，且门禁更严（preference 需要 conf≥0.7 才 active）。
+2. **教训 19 条但多数是候选**：需要后续经历证实才会升 active，这是设计意图。
+3. **方法论 0 条**：如用户所说，本来就不该快；它需要跨项目材料，见 §12。

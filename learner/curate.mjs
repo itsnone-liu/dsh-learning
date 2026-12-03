@@ -20,6 +20,7 @@ import {
   insertCognition,
   recordStage,
 } from '../store/db.mjs';
+import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
 
 export function cognitionId({ kind, scope, machine_id = '', project = '', content }) {
   const h = createHash('sha1')
@@ -294,4 +295,66 @@ export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30 
     retired += 1;
   }
   return { retired, overBy: Math.max(0, chars - maxChars) };
+}
+/**
+ * Consolidate near-duplicate experience.
+ *
+ * Measured problem (2026-12-03): 芒种 produced eight restatements of "随堂测验题生成流程"
+ * because each session re-derived the same procedure with slightly different details.
+ * A store of restatements is not "summarised experience" — it is the same lesson
+ * eight times, and it crowds the budget that real variety needs.
+ *
+ * Deterministic and conservative: same machine + project + kind, Jaccard above the
+ * threshold, keep the richest row (most evidence, then longest body), merge evidence
+ * into it, retire the rest with a reason. No model, fully repeatable.
+ */
+export function consolidateCognition(db, { threshold = 0.6, kinds = null, dryRun = false } = {}) {
+  const rows = db.prepare(
+    `SELECT id, kind, scope, project, machine_id, content, evidence_refs, confidence, status
+       FROM cognition WHERE status IN ('active','candidate')
+      ${kinds ? `AND kind IN (${kinds.map(() => '?').join(',')})` : ''}
+      ORDER BY kind, project, confidence DESC`,
+  ).all(...(kinds ?? []));
+
+  const groups = new Map();
+  for (const r of rows) {
+    const key = `${r.machine_id}|${r.project ?? ''}|${r.kind}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+
+  const retired = [];
+  const merged = [];
+  for (const group of groups.values()) {
+    const kept = [];
+    for (const row of group) {
+      const tokens = new Set(tokenizeBigram(row.content));
+      let target = null;
+      let best = 0;
+      for (const k of kept) {
+        const sim = jaccard(tokens, new Set(tokenizeBigram(k.row.content)));
+        if (sim >= threshold && sim > best) { best = sim; target = k; }
+      }
+      if (target) { target.dupes.push({ row, sim: best }); continue; }
+      kept.push({ row, dupes: [] });
+    }
+    for (const k of kept) {
+      if (k.dupes.length === 0) continue;
+      const evidence = new Set();
+      for (const src of [k.row, ...k.dupes.map((d) => d.row)]) {
+        try { for (const e of JSON.parse(src.evidence_refs ?? '[]')) evidence.add(typeof e === 'string' ? e : `${e?.session_id}:${e?.seq}`); } catch { /* ignore */ }
+      }
+      merged.push({ keep: k.row.id, dropped: k.dupes.map((d) => d.row.id), evidence: evidence.size });
+      if (dryRun) continue;
+      db.prepare('UPDATE cognition SET evidence_refs = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify([...evidence]), Date.now(), k.row.id);
+      for (const d of k.dupes) {
+        db.prepare("UPDATE cognition SET status = 'retired', retired_reason = ?, updated_at = ? WHERE id = ?")
+          .run(`near_duplicate_of:${k.row.id}`, Date.now(), d.row.id);
+        retired.push(d.row.id);
+        recordStage(db, { cognition_id: d.row.id, stage: 'consolidated', signal: 'near_duplicate', value: d.sim });
+      }
+    }
+  }
+  return { merged: merged.length, retired: retired.length, detail: merged };
 }
