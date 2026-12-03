@@ -111,11 +111,25 @@ export function makeTools(db, { maxChars = 6000 } = {}) {
   const budget = (text) => clip(text, maxChars);
   const tools = {
     'ep.search': (args) => {
-      const rows = searchEpisodes(db, String(args.q ?? ''), {
-        limit: Math.min(Number(args.limit ?? 6), 10), project: args.project ?? null,
-      });
-      const text = rows.map((r) => `[${r.episode_id}] (${r.outcome}) ${clip(r.objective, 200)}\n   got: ${clip(r.result, 160)}`).join('\n');
-      return { hits: rows.length, text: text || '(no episodes matched)' };
+      const limit = Math.min(Number(args.limit ?? 6), 10);
+      const q = String(args.q ?? '');
+      // MEASURED FAILURE (2026-12-03): two ways this silently returns nothing and the
+      // researcher then concludes "nothing to learn" from starvation rather than from
+      // evidence — (a) the model passes project:"" (empty string, not null), which made
+      // the SQL filter project='' , and (b) it names a project that does not exist in
+      // the store ("child-memory-mcp"). An empty result must never look like an answer.
+      const projectArg = typeof args.project === 'string' ? args.project.trim() : '';
+      const project = projectArg || null;
+      let rows = searchEpisodes(db, q, { limit, project });
+      let note = '';
+      if (rows.length === 0 && project) {
+        rows = searchEpisodes(db, q, { limit, project: null });
+        note = rows.length
+          ? `(project="${project}" matched nothing; the hits below are from ALL projects)`
+          : `(project="${project}" matched nothing, and neither did any other project for this query)`;
+      }
+      const text = rows.map((r) => `[${r.episode_id}] (${r.project}/${r.outcome}) ${clip(r.objective, 200)}\n   got: ${clip(r.result, 160)}`).join('\n');
+      return { hits: rows.length, text: [note, text || '(no episodes matched this query)'].filter(Boolean).join('\n') };
     },
     'ep.get': (args) => {
       const ep = db.prepare('SELECT * FROM episode WHERE episode_id = ?').get(String(args.id ?? ''));

@@ -62,8 +62,11 @@ export const config = {
     models: {
       extract: process.env.DSH_LEARNING_MODEL_EXTRACT || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
       digest: process.env.DSH_LEARNING_MODEL_DIGEST || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
-      research: process.env.DSH_LEARNING_MODEL_RESEARCH || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
-      reflect: process.env.DSH_LEARNING_MODEL_REFLECT || process.env.DSH_LEARNING_MODEL || 'deepseek-v4.1-flash',
+      // Association and abstraction run on the pro model (user decision 2026-12-03):
+      // reasoning is what the money is for; extraction stays on Flash because it is a
+      // classification task that reasoning actively hurts (see learner/llm.mjs).
+      research: process.env.DSH_LEARNING_MODEL_RESEARCH || 'deepseek-v4-pro',
+      reflect: process.env.DSH_LEARNING_MODEL_REFLECT || 'deepseek-v4-pro',
     },
     apiKey: process.env.DSH_LEARNING_API_KEY || '',
     apiKeyEnvCandidates: (process.env.DSH_LEARNING_KEY_ENVS || 'TOKENPLAN_API_KEY,DASHSCOPE_TOKENPLAN_API_KEY,DASHSCOPE_API_KEY').split(','),

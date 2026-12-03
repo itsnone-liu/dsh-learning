@@ -148,3 +148,13 @@ test('runResearch counts seeds, calls and conclusions', async () => {
   assert.equal(stats.calls, 3);
   assert.equal(stats.conclusions.NOTHING, 3);
 });
+test('an empty or unknown project filter must not look like "nothing exists"', () => {
+  const db = mk();
+  upsertEpisode(db, ep(1, { session: 'sR', project: 'realproj' }));
+  const tools = makeTools(db);
+  const emptyProject = tools['ep.search']({ q: 'objective', project: '' });
+  assert.ok(emptyProject.hits >= 1, 'project:"" must be treated as "no filter"');
+  const unknown = tools['ep.search']({ q: 'objective', project: 'child-memory-mcp' });
+  assert.ok(unknown.hits >= 1, 'an unknown project must fall back to searching all projects');
+  assert.match(unknown.text, /matched nothing/);
+});

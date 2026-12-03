@@ -196,7 +196,7 @@ seed ──▶ [PLAN]  模型输出 1–3 个研究方向(自由文本) + 每个
 |---|---|---|
 | ① 证据数量 ≠ 认知正确性 | 计数只作为**最低门槛**；研究者提示词强制"提出任何泛化前先找反例"，并把 `boundary`（适用边界）与 `counterexample`（找过什么反例）**写进认知行**（`cognition.counterexamples`），人可据此判真假 | `learner/research.mjs` `applyConclusion`、`learner/curate.mjs` |
 | ② 不能只从失败中学习 | 种子配额里**预留开放式抽样**（默认 40%）对成功工作取样；失败种子有上限，剩余名额由开放样本补满。抽样用日期哈希，可复现、不重复 | `learner/research.mjs` `selectSeeds` |
-| ③ 不同任务用不同模型 | `llm.models = {extract, digest, research, reflect}` 四档，按调用点命名；默认都是 Flash，可用 `DSH_LEARNING_MODEL_RESEARCH` 单独把"关联/抽象"换成强模型 | `config.mjs`、`learner/llm.mjs` `withModel` |
+| ③ 不同任务用不同模型 | `llm.models` 四档：`extract`/`digest` = `deepseek-v4.1-flash`，`research`/`reflect` = **`deepseek-v4-pro`**（用户 2026-12-03 指定）；实测 thinking 开启会空正文/协议漂移，故研究者仍 `enable_thinking:false` | `config.mjs`、`learner/llm.mjs` `withModel` |
 | ④ 覆盖率 ≠ 学习完成率 | `sessions_learned.learn_state` 四态：`understood` / `partial`（部分被审核拒绝）/ `blocked`（全被拒）/ `empty`；`learnStateCounts()` 可随时对账 | `store/db.mjs` |
 
 ### 仍未做（明确记账）

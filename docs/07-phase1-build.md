@@ -219,3 +219,32 @@ seed(显著性/开放抽样) → [PLAN] 模型自选 1–3 个工具调用 → [
    （明确要求"从已有证据必须给结论，NOTHING 也是合格答案"）。
 2. **开放抽样配额被失败种子吃光**：现在失败种子有上限（`n - openQuota`），
    剩余名额由开放样本补满；否则"只从失败中学习"会以代码方式固化下来。
+
+### 8.4 模型档位实测（deepseek-v4-pro）
+
+用户 2026-12-03 指定"关联/抽象换 deepseek pro"。端点可用清单里有 `deepseek-v4-pro`、`deepseek-v4-pro-0813`，
+取前者（跟随最新），`extract`/`digest` 仍留 `deepseek-v4.1-flash`。
+
+| 配置 | 单次调用 | 输出 | 结论 |
+|---|---|---|---|
+| pro + `enable_thinking:false` | 2.8–5.6 s | 207–740 字符，JSON 合规 | ✅ 采用 |
+| pro + `enable_thinking:true`，`max_tokens=700` | 18 s | **空正文**，`finish=length`，reasoning 700 | ❌ 与 9 月 deepseek-flash 那次同一个坑 |
+| pro + thinking，`max_tokens=2500–4000` | **37–39 s** | 有正文，但**协议漂移**：模型开始输出 `{"tool_calls":[{"type":"bash",...}]}`，幻想自己能跑 bash | ❌ 不可用 |
+
+推理档在"必须严格输出 JSON"的任务上反而更差：思考吃掉预算、延迟 7 倍、还偏离协议。
+所以研究者仍走 `enable_thinking:false`，靠 pro 的非思考推理 + 强制结论轮收口。这是一次**有数据的否决**，
+不是没试。
+
+### 8.5 换强模型后暴露的真 bug：检索"空结果"的两种假象
+
+换 pro 之后第一轮 **4 个种子全部 NOTHING**，看 trail 才发现不是模型变保守，是它**被饿死**：
+`ep.search` 的 `hits` 全是 0，而同一条查询手工重放却有 6 条结果。两个原因：
+
+1. 模型会传 `project: ""`（空串而非 null）→ SQL 变成 `project = ''` → 永远 0 条；
+2. 模型会传**库里不存在**的 project（如 `child-memory-mcp`）→ 过滤掉一切。
+
+两者都会让"检索不到"伪装成"确实没有什么可学"。修复：空串按无过滤处理；指定 project 命中 0 条时
+自动回退到全库检索，并在结果里明写 `(project="x" matched nothing; the hits below are from ALL projects)`。
+修复后同一批种子 `hits` 从 0 变成 6，pro 也不再全判 NOTHING（4 个种子 1 条新认知）。
+
+教训：**只读工具的空结果必须能区分"没有"和"查错了"**，否则模型会把工具 bug 当成世界的事实。
