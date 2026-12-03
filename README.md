@@ -40,8 +40,12 @@ bin/dsh-learning pause|resume    # 秒级暂停
 | [docs/04-minimal-design.md](docs/04-minimal-design.md) | Phase 1 施工蓝本：进程模型、5 张表 schema、Collector/Observer/Associator/Reflector/Curator/Recall/Evaluator、预算、里程碑、明确不做的事、与方案的偏差待裁定 |
 | [docs/05-memory-chain-diagnosis.md](docs/05-memory-chain-diagnosis.md) | 记忆链路五环节拆解 + 六类结构性故障（F1–F6）与修复优先级 |
 | [docs/06-evidence.md](docs/06-evidence.md) | 全部证据的可复现命令与实测输出；末尾列出"未能核验"的 6 项 |
+| [docs/08-next-phase-plan.md](docs/08-next-phase-plan.md) | **Phase 2 对齐稿**：学习单位改 session/chunk、Associator 作为模型自主的研究者循环、insight/methodology 分层与跨 session 佐证闸门、注入 A/B |
 
 ## 下一步（需用户裁定）
+
+> 2026-12-03 审阅后，下一步已重排为 P0 Associator + P0 批量经历学习 + P1 注入 + P1 独立 Researcher，设计与验收见 [docs/08-next-phase-plan.md](docs/08-next-phase-plan.md)（含 4 条待裁定）。以下为 Phase 1 立项时的原始三问，保留备查。
+
 
 1. 是否批准 Phase 1 按 `04-minimal-design.md` 施工（影子模式、不注入、不写 evolve 存储）。
 2. `04` 文档 §13 列了 4 处与方案的偏差（注入预算按字符而非 token、Phase 1 就上 embedding、影子期必须产出重复探索基线、cron 时间避让），需确认。
