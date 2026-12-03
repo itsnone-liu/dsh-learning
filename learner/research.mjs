@@ -214,6 +214,7 @@ export function makeTools(db, { maxChars = 6000 } = {}) {
 // ───────────────────────────────── the loop ─────────────────────────────────
 
 function renderSeed(seed) {
+  if (seed.text) return seed.text;
   const head = `SEED ${seed.kind} ${seed.ref}`;
   const ep = seed.episode;
   if (!ep) return head;
@@ -359,7 +360,9 @@ export function applyConclusion(db, seed, conclusion) {
   if (content.length < 6) return null;
   const candidate = {
     kind,
-    scope: conclusion.scope === 'user' || conclusion.scope === 'machine' ? conclusion.scope : 'project',
+    scope: conclusion.scope === 'user' || conclusion.scope === 'machine'
+      ? conclusion.scope
+      : (seed.kind === 'topic' ? 'machine' : 'project'),
     confidence: Math.max(0, Math.min(1, Number(conclusion.confidence ?? 0.6))),
     content: content.length > maxChars ? `${content.slice(0, maxChars - 1)}…` : content,
     evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.map(String) : [],
@@ -369,7 +372,10 @@ export function applyConclusion(db, seed, conclusion) {
   if (conclusion.counterexample) candidate.counterexample = String(conclusion.counterexample).slice(0, 300);
   const ep = seed.episode;
   const res = applyCandidate(db, candidate, {
-    machine_id: ep?.machine_id ?? null,
+    machine_id: ep?.machine_id ?? seed.machine_id ?? null,
+    // A topic seed is about a claim, not a project: project-scoped rows would be
+    // invisible to the other project that motivated the claim, so the default scope
+    // for topics is the machine (which is exactly "this agent, all its projects").
     project: ep?.project ?? conclusion.project ?? null,
     episode_id: ep?.episode_id ?? null,
   });

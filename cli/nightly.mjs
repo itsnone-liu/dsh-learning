@@ -13,7 +13,8 @@ import { config, isPaused } from '../config.mjs';
 import { openStore, ensureEpisodeIndex, backfillLearnState } from '../store/db.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
-import { runResearch } from '../learner/research.mjs';
+import { runResearch, researchSeed } from '../learner/research.mjs';
+import { proposeTopicGroups, buildTopicSeed } from '../learner/topics.mjs';
 import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
 import { recall, logShadow } from '../recall/recall.mjs';
 import { memoryHealth } from '../lib/memory-health.mjs';
@@ -109,6 +110,28 @@ const observe = await observeSessions(db, config, { limit: config.sessionUnitsPe
  * seeds rather than by time — a night with three seeds costs about a minute.
  */
 const research = await runResearch(db, config, { seeds: config.researchSeedsPerRun });
+
+/**
+ * Topic units (docs/07 §12): the only unit that can ever produce cross-project
+ * evidence, because it starts from a claim rather than from a session. One group per
+ * night keeps it cheap; the researcher still has to find instances in another project
+ * before anything becomes a methodology.
+ */
+const topics = { groups: 0, research: [] };
+if (config.topicResearchPerRun > 0) {
+  const machines = db.prepare(
+    "SELECT DISTINCT machine_id FROM cognition WHERE machine_id IS NOT NULL",
+  ).all().map((r) => r.machine_id);
+  for (const machine of machines.slice(0, config.topicResearchPerRun)) {
+    const groups = await proposeTopicGroups(db, config, { machine_id: machine });
+    const pick = groups.sort((a, b) => b.members.length - a.members.length).slice(0, 1);
+    for (const group of pick) {
+      const res = await researchSeed(db, config, buildTopicSeed(db, group), {});
+      topics.research.push({ topic: group.id, machine, conclusion: res.conclusion, cognition: res.cognition_id });
+    }
+    topics.groups += pick.length;
+  }
+}
 const promotion = reevaluateCandidates(db);
 const capacity = enforceCapacity(db, {
   maxRecords: config.activeMaxRecords,
@@ -125,6 +148,7 @@ const summary = {
   agentMemory,
   observe,
   research,
+  topics,
   capacity,
 };
 log(summary);

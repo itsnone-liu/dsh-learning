@@ -123,6 +123,9 @@ export const config = {
   // dominant one. Without it the store is 90% one project and cross-project
   // evidence (the only way `methodology` can ever be earned) never accumulates.
   researchForeignSeeds: int('DSH_LEARNING_RESEARCH_FOREIGN', 1),
+  // Topic units cost one mapper call + a couple of research calls; one per night is
+  // enough to keep cross-project evidence accumulating without dominating the budget.
+  topicResearchPerRun: int('DSH_LEARNING_TOPICS_PER_RUN', 1),
 
   // Capacity governance for cognition rows (mirrors the diagnosis: a store that
   // only grows is worse than no store).

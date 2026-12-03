@@ -20,10 +20,10 @@ shift || true
 # 1) Validate mode and handle the node-free commands first: pause/resume must keep
 #    working even when node cannot be found.
 case "$MODE" in
-  nightly|collect|observe|report|status|backfill|research) ;;
+  nightly|collect|observe|report|status|backfill|research|topics) ;;
   pause)  touch "$HOME_DIR/PAUSE"; echo "paused: $HOME_DIR/PAUSE"; exit 0 ;;
   resume) rm -f "$HOME_DIR/PAUSE"; echo "resumed"; exit 0 ;;
-  *) echo "usage: dsh-learning {nightly|collect|observe|report|status|backfill|research|pause|resume}" >&2; exit 64 ;;
+  *) echo "usage: dsh-learning {nightly|collect|observe|report|status|backfill|research|topics|pause|resume}" >&2; exit 64 ;;
 esac
 
 # 2) cron runs with a minimal PATH: node lives under nvm here. Resolve it explicitly
