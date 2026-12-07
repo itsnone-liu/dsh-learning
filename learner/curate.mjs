@@ -154,7 +154,13 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
       excludeEpisode: ctx.episode_id ?? null,
     })
     : 0;
-  const evidenceSessions = [...new Set((candidate.evidence ?? []).map((r) => String(r).split(':')[0]))];
+  // 2026-12-07 修 P1-2：用统一解析器算 distinctSessions。
+  // 旧写法 `String(r).split(':')[0]` 对没有冒号的 `sessionId#tNN` ref 返回
+  // 整个字符串（含 #tNN）→ 每个 turn 算一个独立 session → 同一 session 的
+  // 5 个 turn 就能通过"跨 2 个 session"的 insight 闸门。
+  const evidenceSessions = [...new Set(
+    (candidate.evidence ?? []).map((r) => parseEvidenceRef(r).sessionId).filter(Boolean),
+  )];
   const distinctSessions = evidenceSessions.length;
   const distinctProjects = evidenceSessions.length
     ? db.prepare(
@@ -217,6 +223,98 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
  *
  * @returns {{promoted:number, checked:number, details:object[]}}
  */
+/**
+ * Parse an evidence reference into its parts.
+ *
+ * Two incompatible formats exist in the wild:
+ *   - `sessionId:seq`   — 158 refs, produced by the observer (point at an event seq)
+ *   - `sessionId#tNN`   — 25 refs, produced by the researcher loop (point at an episode)
+ *
+ * 2026-12-07 修 P1-2：旧代码用 `String(r).split(':')[0]` 取 session id。
+ * 对 `sessionId#tNN` 这种**没有冒号**的 ref，split 返回**整个字符串**
+ * （含 `#tNN`）→ 每个 turn 算一个独立 session → 用同一 session 的 5 个 turn
+ * 就能通过"跨 2 个 session"的 insight 闸门（实测 cog_e52a9be523a4：
+ * distinctSessions 从真实的 1 被算成 5）。
+ *
+ * 现在统一走这个解析器：`#` 优先，其次最后一个 `:`。
+ *
+ * @param {unknown} ref
+ * @returns {{sessionId: string, seq: number|null, episodeId: string|null}}
+ */
+export function parseEvidenceRef(ref) {
+  const text = String(ref ?? '').trim();
+  if (!text) return { sessionId: '', seq: null, episodeId: null };
+  const hashAt = text.indexOf('#');
+  if (hashAt > 0) {
+    const sessionId = text.slice(0, hashAt);
+    const turn = text.slice(hashAt + 1).replace(/^t/i, '');
+    const n = Number.parseInt(turn, 10);
+    return {
+      sessionId,
+      seq: Number.isFinite(n) ? n : null,
+      episodeId: `${sessionId}#t${turn}`,
+    };
+  }
+  const colonAt = text.lastIndexOf(':');
+  if (colonAt > 0) {
+    const sessionId = text.slice(0, colonAt);
+    const n = Number.parseInt(text.slice(colonAt + 1), 10);
+    return {
+      sessionId,
+      seq: Number.isFinite(n) ? n : null,
+      episodeId: null,
+    };
+  }
+  return { sessionId: text, seq: null, episodeId: null };
+}
+
+/**
+ * Find the episode a cognition's first evidence ref points at.
+ *
+ * 2026-12-07 修 P1-1（旧实现恒返回 null → 自证）：
+ * 旧代码 `String(evidence[0]).replace(/:\d+$/, '')` 把 `sessionId:seq` 去掉
+ * `:seq` 得到 `sessionId`，然后 `WHERE episode_id = sessionId` 去查——
+ * 但 episode_id 实际是 `sessionId#tN`，**永远查不到** → `after = 0` →
+ * `verifiedByLaterEpisode` 的 `started_at > 0` 条件恒真 → 候选**自己的源
+ * episode** 就被当成"后续独立验证"。
+ *
+ * 实测：12-04 晋升的 4 条 env_fact，正确的 after 约束下有 2 条
+ * verified 从 15 掉到 1 —— 本不该激活。
+ *
+ * 现在：按 ref 的真实格式定位 episode
+ *   - `sessionId#tN` → 直接按 episode_id 查
+ *   - `sessionId:seq` → 按 session_id 查该 session 里**包含该 seq** 的 episode
+ *     （episode 的 evidence_refs 里带 seq）
+ *
+ * @returns {object|null} episode row
+ */
+export function findSourceEpisode(db, evidence) {
+  if (!Array.isArray(evidence) || evidence.length === 0) return null;
+  const first = parseEvidenceRef(evidence[0]);
+  if (!first.sessionId) return null;
+  if (first.episodeId) {
+    const direct = db.prepare('SELECT * FROM episode WHERE episode_id = ?').get(first.episodeId);
+    if (direct) return direct;
+  }
+  // `sessionId:seq` → 找该 session 里引用了这个 seq 的 episode
+  if (first.seq !== null) {
+    const like = db.prepare(
+      `SELECT * FROM episode WHERE session_id = ? AND evidence_refs LIKE ?
+        ORDER BY started_at ASC LIMIT 1`,
+    ).get(first.sessionId, `%${first.seq}%`);
+    if (like) return like;
+  }
+  // 兜底：该 session 最早的那个 episode
+  const fallback = db.prepare(
+    'SELECT * FROM episode WHERE session_id = ? ORDER BY started_at ASC LIMIT 1',
+  ).get(first.sessionId);
+  return fallback ?? null;
+}
+
+/**
+ * @param {unknown} candidate
+ * @returns {{promoted:number, checked:number, details:object[]}}
+ */
 export function reevaluateCandidates(db, { limit = 100 } = {}) {
   const rows = db
     .prepare("SELECT * FROM cognition WHERE status = 'candidate' ORDER BY created_at ASC LIMIT ?")
@@ -226,9 +324,9 @@ export function reevaluateCandidates(db, { limit = 100 } = {}) {
   for (const row of rows) {
     let evidence = [];
     try { evidence = JSON.parse(row.evidence_refs ?? '[]'); } catch { evidence = []; }
-    const sourceEpisode = evidence.length
-      ? db.prepare('SELECT * FROM episode WHERE episode_id = ?').get(String(evidence[0]).replace(/:\d+$/, ''))
-      : null;
+    // 2026-12-07 修 P1-1：用能真正定位到 episode 的解析器，
+    // 否则 after 恒为 0 → 候选自己验证自己（自证）。
+    const sourceEpisode = findSourceEpisode(db, evidence);
     const after = sourceEpisode?.ended_at ?? sourceEpisode?.started_at ?? 0;
     const verified = verifiedByLaterEpisode(db, { content: row.content }, {
       machine_id: row.machine_id,
@@ -236,7 +334,11 @@ export function reevaluateCandidates(db, { limit = 100 } = {}) {
       after,
       excludeEpisode: sourceEpisode?.episode_id ?? null,
     });
-    const distinctSessions = new Set(evidence.map((r) => String(r).split(':')[0])).size;
+    // 2026-12-07 修 P1-2：用统一解析器算 distinctSessions。
+    const evidenceSessions = [...new Set(
+      (evidence ?? []).map((r) => parseEvidenceRef(r).sessionId).filter(Boolean),
+    )];
+    const distinctSessions = evidenceSessions.length;
     const decision = initialStatus(
       { kind: row.kind, scope: row.scope, confidence: row.confidence, evidence },
       { verifiedEvidence: verified, distinctSessions },
