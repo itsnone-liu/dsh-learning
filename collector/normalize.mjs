@@ -201,19 +201,40 @@ function buildEpisode(bucket, ctx, limits, objective) {
     || clip(attempts.at(-1)?.outputHead ?? '', limits.resultChars);
 
   const evidence = [...new Set(bucket.evidence)].slice(0, limits.maxEvidenceRefs);
-  const attemptBlob = attempts.map((a) => ({
-    seq: a.seq,
-    name: a.name,
-    digest: a.digest,
-    args: a.args,
-    paths: a.paths,
-    isError: a.isError === true,
-  }));
 
   const signal = describeSignal(bucket, attempts);
 
-  const safe = redact(JSON.stringify({ objective, attemptBlob, result, signal }));
-  const parsed = JSON.parse(safe.text);
+  // 2026-12-07 修 P0-1（致命：整个 nightly 自 12-05 起 100% 崩溃）。
+  //
+  // 旧写法：`redact(JSON.stringify({...}))` 再 `JSON.parse` 回来。
+  // 问题：redact 在 **JSON.stringify 之后** 对整串做正则替换，
+  // 第三分支 `[^\s"',;]{8,}` 会把结尾的反斜杠一起吞掉——
+  // `\\"` 被替换成 `\"`，JSON 的字符串终止引号被吃掉，
+  // 字符串一路吞到下一个 `"`，结构崩掉 → JSON.parse 抛 SyntaxError。
+  //
+  // 实测复现：把毒会话
+  //   session-bd8a9216-3512-47f7-81f9-0198ca39cc72
+  // 重放，得到**完全相同的 position 5935**。
+  //
+  // 新写法：**对结构化字段分别 redact，再 JSON.stringify**。
+  // 这样无论原文含什么转义，输出必然是合法 JSON——结构正确性不再依赖
+  // 正则替换后的串还能不能被 parse 回来。
+  const safeObjective = redact(objective);
+  const safeResult = redact(result);
+  const safeSignal = redact(signal);
+  let argsHits = 0;
+  const safeAttempts = attempts.map((a) => {
+    const redactedArgs = redact(typeof a.args === 'string' ? a.args : JSON.stringify(a.args ?? null));
+    argsHits += redactedArgs.hits;
+    return {
+      seq: a.seq,
+      name: a.name,
+      digest: a.digest,
+      args: redactedArgs.text,
+      paths: a.paths,
+      isError: a.isError === true,
+    };
+  });
 
   return {
     episode_id: `${ctx.sessionId}#t${bucket.turn}`,
@@ -222,14 +243,14 @@ function buildEpisode(bucket, ctx, limits, objective) {
     project: ctx.project,
     started_at: bucket.started_at,
     ended_at: bucket.ended_at,
-    objective: parsed.objective,
-    attempts: JSON.stringify(parsed.attemptBlob),
-    result: parsed.result,
+    objective: safeObjective.text,
+    attempts: JSON.stringify(safeAttempts),
+    result: safeResult.text,
     outcome,
     evidence_refs: JSON.stringify(evidence.map((seq) => ({ session_id: ctx.sessionId, seq }))),
     raw_bytes: ctx.rawBytes,
-    signal: parsed.signal,
-    redaction_hits: safe.hits,
+    signal: safeSignal.text,
+    redaction_hits: safeObjective.hits + safeResult.hits + safeSignal.hits + argsHits,
   };
 }
 

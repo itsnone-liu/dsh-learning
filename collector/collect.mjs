@@ -34,43 +34,60 @@ export function machineId() {
 }
 
 /** Find session log files under a root, newest first. */
-export function listSessionLogs(root, { limit = Infinity } = {}) {
+/**
+ * Recursively discover session logs under a root.
+ *
+ * 2026-12-07 修 P0-3：旧实现只扫 **2 层**（root/project/sessionId/file），
+ * 但 `sessions-archive/` 实际是 3-4 层：
+ *   sessions-archive/auto-20261206_041701/<project>/<sessionId>/session.v4.jsonl.zstd
+ * 实测：磁盘上 1,013 个会话文件，旧实现只看到 33 个 ——
+ * **963 个归档会话从未被采集过**。这是比崩溃更大的黑洞：
+ * 崩溃是"整夜零产出"，漏扫是"永远采不到 95% 的输入"。
+ *
+ * 现在递归下降到最多 `maxDepth` 层，见到 `*.jsonl.zstd` 即收。
+ *
+ * **sessionId 不取目录名**：目录名不总是 session id——
+ * `subagent_fork` 生成的子会话目录名是裸 UUID（实测 9 个），
+ * 子代理会话在 /root/.dsh/sessions 下与普通会话混放。
+ * 真实 session id 在会话**内部**（`session` 事件的 id），由 collectFile
+ * 读 header 时取得；这里只记目录名作为 `dirHint` 兜底。
+ */
+export function listSessionLogs(root, { limit = Infinity, maxDepth = 6 } = {}) {
   if (!existsSync(root)) return [];
   const out = [];
-  for (const projectDir of readdirSync(root)) {
-    const projectPath = join(root, projectDir);
+
+  const walk = (dir, depth, projectDirName) => {
+    if (depth > maxDepth) return;
     let entries;
     try {
-      if (!statSync(projectPath).isDirectory()) continue;
-      entries = readdirSync(projectPath);
+      entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
-    for (const sessionDir of entries) {
-      const dir = join(projectPath, sessionDir);
-      let files;
-      try {
-        files = readdirSync(dir).filter((f) => f.endsWith('.jsonl.zstd'));
-      } catch {
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(path, depth + 1, depth === 0 ? entry.name : projectDirName);
         continue;
       }
-      for (const file of files) {
-        const path = join(dir, file);
-        try {
-          const st = statSync(path);
-          out.push({
-            path,
-            sessionId: sessionDir,
-            projectSlug: projectDir,
-            mtime: st.mtimeMs,
-            size: st.size,
-          });
-        } catch {
-          /* archived mid-scan */
-        }
+      if (!entry.name.endsWith('.jsonl.zstd')) continue;
+      try {
+        const st = statSync(path);
+        out.push({
+          path,
+          // 目录名只是提示；真实 session id 由 collectFile 从 header 读出。
+          dirHint: basename(dir),
+          projectSlug: projectDirName ?? basename(root),
+          mtime: st.mtimeMs,
+          size: st.size,
+        });
+      } catch {
+        /* archived mid-scan */
       }
     }
-  }
+  };
+
+  walk(root, 0, null);
   out.sort((a, b) => b.mtime - a.mtime);
   return out.slice(0, limit);
 }
@@ -99,16 +116,32 @@ export function collectFile(db, file, { limits, machine }) {
   const header = sessionHeader(events);
   if (!header) return { episodes: 0, inserted: 0, updated: 0, skipped: 'no_session_header' };
 
+  // 真实 session id 来自会话头（`session` 事件的 id 字段），不是目录名——
+  // 子代理会话的目录名是裸 UUID（实测 9 个），用目录名会造出假 session id。
+  const sessionId = header.id ?? file.dirHint ?? 'unknown-session';
+
   const cwd = header.cwd ?? '';
   // Windows sessions carry Windows paths ("D:\\AI-Teaching-Assistant"), where POSIX
   // basename() returns the whole string. Split on both separators so a project keeps
   // one name no matter which machine learned it.
   const project = cwd ? (String(cwd).split(/[\\/]/).filter(Boolean).pop() ?? 'unknown') : 'unknown';
-  const episodes = normalizeSession(
-    events,
-    { sessionId: file.sessionId, machineId: machine, project, rawBytes: file.size },
-    limits,
-  );
+  // 2026-12-07 修 P0-2：normalizeSession **漏了 try/catch**——
+  // 同一个函数里 decodeSessionLog（第 90-92 行）有，normalizeSession 没有。
+  // 结果：一个坏文件让整夜收集抛异常终止，**阻断它后面所有文件**
+  // （collect.mjs 按 mtime 倒序，毒文件排前面 → 后面全部采不到）。
+  // 现在：坏文件只跳过自己，继续下一个。
+  let episodes;
+  try {
+    episodes = normalizeSession(
+      events,
+      { sessionId, machineId: machine, project, rawBytes: file.size },
+      limits,
+    );
+  } catch (error) {
+    const message = `normalize:${error.message.slice(0, 120)}`;
+    recordStage(db, { stage: 'collected', signal: 'normalize_failed', value: 1 });
+    return { episodes: 0, inserted: 0, updated: 0, skipped: message };
+  }
 
   let inserted = 0;
   let updated = 0;
