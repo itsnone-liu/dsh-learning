@@ -126,6 +126,9 @@ export const config = {
   // Topic units cost one mapper call + a couple of research calls; one per night is
   // enough to keep cross-project evidence accumulating without dominating the budget.
   topicResearchPerRun: int('DSH_LEARNING_TOPICS_PER_RUN', 1),
+  // 2026-12-07：topic 种子被反复研究（实测 model_topic_1 研究了 23 次，
+  // 每次 NOTHING）——预算全花在重复确认同一件事上。加冷却期。
+  topicResearchCooldownDays: int('DSH_LEARNING_TOPIC_COOLDOWN_DAYS', 14),
 
   // Capacity governance for cognition rows (mirrors the diagnosis: a store that
   // only grows is worse than no store).

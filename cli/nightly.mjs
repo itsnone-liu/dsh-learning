@@ -117,15 +117,33 @@ const research = await runResearch(db, config, { seeds: config.researchSeedsPerR
  * night keeps it cheap; the researcher still has to find instances in another project
  * before anything becomes a methodology.
  */
-const topics = { groups: 0, research: [] };
+const topics = { groups: 0, research: [], skipped_recent: 0 };
 if (config.topicResearchPerRun > 0) {
   const machines = db.prepare(
     "SELECT DISTINCT machine_id FROM cognition WHERE machine_id IS NOT NULL",
   ).all().map((r) => r.machine_id);
+  // 2026-12-07 修：topic 种子**绕过了 respectHistory**——
+  // selectSeeds 里有"14 天内研究过的种子不再选"的检查，但 topic 走的是
+  // proposeTopicGroups → buildTopicSeed 这条路，没有那个检查。实测
+  // model_topic_1 被研究了 **23 次**，每次都 NOTHING —— 预算全花在
+  // 重复确认同一件事上。
+  //
+  // 现在：跳过最近研究过的 topic 种子（可配天数）。
+  const topicCooldownMs = (config.topicResearchCooldownDays ?? 14) * 86_400_000;
+  const recentlyResearched = new Set(
+    db.prepare(
+      'SELECT DISTINCT seed_ref FROM research_trail WHERE seed_kind = ? AND at >= ?',
+    ).all('topic', Date.now() - topicCooldownMs).map((r) => r.seed_ref),
+  );
   for (const machine of machines.slice(0, config.topicResearchPerRun)) {
     const groups = await proposeTopicGroups(db, config, { machine_id: machine });
     const pick = groups.sort((a, b) => b.members.length - a.members.length).slice(0, 1);
     for (const group of pick) {
+      if (recentlyResearched.has(group.id)) {
+        topics.skipped_recent += 1;
+        log({ event: 'topic_skipped', topic: group.id, machine, reason: 'researched recently' });
+        continue;
+      }
       const res = await researchSeed(db, config, buildTopicSeed(db, group), {});
       topics.research.push({ topic: group.id, machine, conclusion: res.conclusion, cognition: res.cognition_id });
     }
