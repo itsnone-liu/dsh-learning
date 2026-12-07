@@ -19,7 +19,10 @@ import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { decodeSessionLog, parseEvents } from '../lib/zstd.mjs';
 import { normalizeSession } from './normalize.mjs';
-import { upsertEpisode, getCheckpoint, setCheckpoint, recordStage } from '../store/db.mjs';
+import {
+  upsertEpisode, getCheckpoint, setCheckpoint, recordStage,
+  markFileCollected, collectedPaths,
+} from '../store/db.mjs';
 
 /** Stable machine identity: hostname + /etc/machine-id prefix (survives renames). */
 export function machineId() {
@@ -174,43 +177,38 @@ export function runCollect(db, opts) {
   const files = [];
   for (const root of roots) files.push(...listSessionLogs(root));
 
-  // 2026-12-07 修 P1-3：checkpoint 之前被 import 却从未被调用，
-  // 所以每晚都从 0 全量重扫 1,013 个文件（315MB），幂等性 100% 靠
-  // episode_id 去重硬扛。而 maxSessions=40 的预算根本追不上——
-  // 按 mtime 倒序，每晚永远只处理最新的 40 个，旧的一直采不到。
+  // 2026-12-07 修 P1-3（第二版）：**显式登记已采集的文件路径**。
   //
-  // 现在：用 checkpoint 作为时间下界。**按项目分别判断**——不能用
-  // 全局 MAX(last_time)：那样一个"新项目"的 checkpoint 会把其他项目的
-  // 文件全部跳过（永远补不回来）。也不该用 MIN（那等于没过滤）。
+  // 第一版用 checkpoint（last_time 水位线）当判据，实测不行：
+  // 水位线只对"单调递增的新文件流"有效。回填要按 mtime **升序**处理旧文件
+  // （降序会卡在最新文件上），但升序处理旧文件**不会让 MAX(last_time) 前进**
+  // → 那些文件永远算 stale → 每轮重跑同一批（实测：轮 0 inserted 523，
+  // 轮 1-7 全是 0）。
   //
-  // 每个文件的判定：**它自己那个项目**的 checkpoint。
-  //   mtime > 该项目 checkpoint → 未采过，优先
-  //   否则 → 已采过（可能是上次没跑完），排后面等预算
-  const checkpoints = new Map(
-    db.prepare('SELECT project, last_time FROM checkpoint WHERE machine_id = ?')
-      .all(machine)
-      .map((r) => [r.project, Number(r.last_time) || 0]),
-  );
-  const floorFor = (slug) => checkpoints.get(slug) ?? 0;
+  // 现在：已采集的**路径**才是判据。checkpoint 保留为辅助信息
+  // （记录"读到哪了"，便于人工排查）。
+  const already = collectedPaths(db, machine);
 
   const fresh = [];
   const stale = [];
   for (const f of files) {
+    if (already.has(f.path)) continue;          // 已采集过 → 跳过（幂等）
     if (sinceTime !== null && f.mtime < sinceTime) {
-      stale.push(f);
+      stale.push(f);                             // 显式要求只处理某个时间之后
       continue;
     }
-    if (f.mtime > floorFor(f.projectSlug)) fresh.push(f);
-    else stale.push(f);
+    fresh.push(f);
   }
-  // 新文件优先；同组内按 mtime 倒序（新的先采）
+  // 新文件优先（mtime 降序：越新越先）；
+  // 旧文件（回填）按 mtime **升序**——从最老的开始补，checkpoint 才能单调前进。
   fresh.sort((a, b) => b.mtime - a.mtime);
-  stale.sort((a, b) => b.mtime - a.mtime);
+  stale.sort((a, b) => a.mtime - b.mtime);
   const candidates = [...fresh, ...stale];
 
   const stats = {
     files: 0, episodes: 0, inserted: 0, updated: 0, bytes: 0,
     skipped: [], fresh: fresh.length, stale: stale.length,
+    alreadyCollected: already.size,
   };
   for (const file of candidates) {
     if (stats.files >= maxSessions) break;
@@ -225,6 +223,11 @@ export function runCollect(db, opts) {
     // Per-project checkpoint: remember how far we've read.
     setCheckpoint(db, machine, file.projectSlug, {
       last_time: file.mtime, last_session: file.dirHint,
+    });
+    // 显式登记已采集路径——幂等去重的真实判据（checkpoint 只是辅助信息）。
+    markFileCollected(db, file.path, {
+      machine_id: machine, project: file.projectSlug,
+      mtime: file.mtime, size: file.size, episodes: res.episodes,
     });
   }
   return stats;

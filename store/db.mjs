@@ -154,6 +154,29 @@ CREATE TABLE IF NOT EXISTS checkpoint (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (machine_id, project)
 );
+
+-- 2026-12-07 修 P1-3 的第二版：水位线（last_time）语义**不适用于乱序回填**。
+--
+-- 症状：回填 984 个归档会话时，轮 0 inserted 523，轮 1-7 inserted 全是 0——
+-- 每轮都重新处理同一批文件，永远推进不了。
+--
+-- 原因：checkpoint 记的是 MAX(last_time)。回填按 mtime **升序**处理旧文件
+-- （降序会卡住，见 collector/collect.mjs 的排序注释），但升序处理旧文件
+-- **不会让 MAX(last_time) 前进**——水位线只对"单调递增的新文件流"有效。
+-- 于是那些文件永远被判定为 stale，每轮重跑。
+--
+-- 正确做法：显式记录**已采集的文件路径**。这是幂等去重的真实依据
+-- （episode_id 去重只是结果，不是判据）。
+CREATE TABLE IF NOT EXISTS collected_file (
+  path       TEXT PRIMARY KEY,
+  machine_id TEXT,
+  project    TEXT,
+  mtime      REAL,
+  size       INTEGER,
+  episodes   INTEGER DEFAULT 0,
+  collected_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collected_file_machine ON collected_file(machine_id);
 `;
 
 export function openStore(dbPath, { readonly = false } = {}) {
@@ -347,6 +370,35 @@ export function setCheckpoint(db, machineId, project, { last_time, last_session 
        last_session = excluded.last_session,
        updated_at = excluded.updated_at`,
   ).run(machineId, project, last_time, last_session, Date.now());
+}
+
+// ── 已采集文件登记（2026-12-07）────────────────────────────────────────
+// 水位线（checkpoint.last_time）只对"单调递增的新文件流"有效；
+// 乱序回填（按 mtime 升序补旧文件）不会让水位线前进 → 回填卡死。
+// 显式登记路径才是幂等去重的真实依据。
+
+export function markFileCollected(db, path, { machine_id = null, project = null, mtime = 0, size = 0, episodes = 0 }) {
+  db.prepare(
+    `INSERT INTO collected_file(path, machine_id, project, mtime, size, episodes, collected_at)
+     VALUES(?,?,?,?,?,?,?)
+     ON CONFLICT(path) DO UPDATE SET
+       episodes = excluded.episodes,
+       collected_at = excluded.collected_at`,
+  ).run(path, machine_id, project, mtime, size, episodes, Date.now());
+}
+
+export function collectedPaths(db, machineId = null) {
+  const rows = machineId
+    ? db.prepare('SELECT path FROM collected_file WHERE machine_id = ? OR machine_id IS NULL').all(machineId)
+    : db.prepare('SELECT path FROM collected_file').all();
+  return new Set(rows.map((r) => r.path));
+}
+
+export function collectedFileStats(db) {
+  const row = db.prepare(
+    'SELECT COUNT(*) AS n, COALESCE(SUM(episodes),0) AS eps FROM collected_file',
+  ).get();
+  return { files: row.n, episodes: row.eps };
 }
 // ─────────────────────────── session units (docs/08 §2) ───────────────────────────
 
