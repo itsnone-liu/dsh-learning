@@ -168,15 +168,50 @@ export function runCollect(db, opts) {
     maxSessions = 40,
     maxBytes = 40 * 1024 * 1024,
     machine = machineId(),
-    sinceTime = 0,
+    sinceTime = null,
   } = opts;
 
   const files = [];
   for (const root of roots) files.push(...listSessionLogs(root));
-  // Newest first, skip anything older than the newest checkpoint floor.
-  const candidates = files.filter((f) => f.mtime >= sinceTime).slice(0, maxSessions * 3);
 
-  const stats = { files: 0, episodes: 0, inserted: 0, updated: 0, bytes: 0, skipped: [] };
+  // 2026-12-07 修 P1-3：checkpoint 之前被 import 却从未被调用，
+  // 所以每晚都从 0 全量重扫 1,013 个文件（315MB），幂等性 100% 靠
+  // episode_id 去重硬扛。而 maxSessions=40 的预算根本追不上——
+  // 按 mtime 倒序，每晚永远只处理最新的 40 个，旧的一直采不到。
+  //
+  // 现在：用 checkpoint 作为时间下界。**按项目分别判断**——不能用
+  // 全局 MAX(last_time)：那样一个"新项目"的 checkpoint 会把其他项目的
+  // 文件全部跳过（永远补不回来）。也不该用 MIN（那等于没过滤）。
+  //
+  // 每个文件的判定：**它自己那个项目**的 checkpoint。
+  //   mtime > 该项目 checkpoint → 未采过，优先
+  //   否则 → 已采过（可能是上次没跑完），排后面等预算
+  const checkpoints = new Map(
+    db.prepare('SELECT project, last_time FROM checkpoint WHERE machine_id = ?')
+      .all(machine)
+      .map((r) => [r.project, Number(r.last_time) || 0]),
+  );
+  const floorFor = (slug) => checkpoints.get(slug) ?? 0;
+
+  const fresh = [];
+  const stale = [];
+  for (const f of files) {
+    if (sinceTime !== null && f.mtime < sinceTime) {
+      stale.push(f);
+      continue;
+    }
+    if (f.mtime > floorFor(f.projectSlug)) fresh.push(f);
+    else stale.push(f);
+  }
+  // 新文件优先；同组内按 mtime 倒序（新的先采）
+  fresh.sort((a, b) => b.mtime - a.mtime);
+  stale.sort((a, b) => b.mtime - a.mtime);
+  const candidates = [...fresh, ...stale];
+
+  const stats = {
+    files: 0, episodes: 0, inserted: 0, updated: 0, bytes: 0,
+    skipped: [], fresh: fresh.length, stale: stale.length,
+  };
   for (const file of candidates) {
     if (stats.files >= maxSessions) break;
     if (stats.bytes + file.size > maxBytes) break;
@@ -188,8 +223,9 @@ export function runCollect(db, opts) {
     stats.updated += res.updated;
     if (res.skipped) stats.skipped.push({ path: file.path, reason: res.skipped });
     // Per-project checkpoint: remember how far we've read.
-    const project = file.projectSlug.replace(/^--|--$/g, '').split('-').slice(-1)[0] || 'unknown';
-    setCheckpoint(db, machine, project, { last_time: file.mtime, last_session: file.sessionId });
+    setCheckpoint(db, machine, file.projectSlug, {
+      last_time: file.mtime, last_session: file.dirHint,
+    });
   }
   return stats;
 }
