@@ -44,3 +44,38 @@ test('repeated_failure 种子会出现（原来几乎不出场）', () => {
     `repeated_failure 种子应出现，实际分布 ${JSON.stringify(kinds)}`);
   db.close();
 });
+
+
+test('repeated_failure 只选**真失败**（turn_end:error），不含中途 error 但最终成功', () => {
+  const db = openStore(':memory:');
+  const now = Date.now();
+  // 一个"真失败"
+  db.prepare(
+    `INSERT INTO episode(episode_id, session_id, machine_id, project, started_at, ended_at,
+       objective, attempts, result, outcome, signal, observed_at, evidence_refs)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    'sessF#t1', 'sessF', 'm1', 'p1', now, now + 100,
+    '要做某件事',
+    JSON.stringify([{ seq: 1, name: 'bash', digest: 'bash:aaaa', args: '{}', isError: true }]),
+    '', 'failed', 'turn_end:error', now, '[]',
+  );
+  // 一个"中途 error 但最终成功"
+  db.prepare(
+    `INSERT INTO episode(episode_id, session_id, machine_id, project, started_at, ended_at,
+       objective, attempts, result, outcome, signal, observed_at, evidence_refs)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    'sessG#t1', 'sessG', 'm1', 'p1', now, now + 100,
+    '做另一件事',
+    JSON.stringify([{ seq: 1, name: 'bash', digest: 'bash:aaaa', args: '{}', isError: true }]),
+    '全部搞定', 'failed', 'exploration_heavy(9) errors(1)', now, '[]',
+  );
+
+  const groups = groupFailedByDigest(db, { since: 0 });
+  const members = [...groups.values()].flat().map((e) => e.episode_id);
+  assert.ok(members.includes('sessF#t1'), '真失败应入选');
+  assert.ok(!members.includes('sessG#t1'),
+    '"中途 error 但最终成功"不是失败，不该入选');
+  db.close();
+});

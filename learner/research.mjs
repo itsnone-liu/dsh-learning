@@ -42,8 +42,18 @@ const clip = (s, n) => {
  */
 export function groupFailedByDigest(db, { since = 0 } = {}) {
   const groups = new Map();
+  // 2026-12-08 修：只取**真失败**。
+  //
+  // `outcome='failed'` 里 **61% 是"过程中有 error 但最终成功"**（result 字段里
+  // 存的是成功的回复，如"✅ 四件套全部部署"）——它们根本不是失败。
+  // 用它们当种子，模型看到的是正常工作的回，只能 NOTHING
+  // （实测最近 4 次 repeated_failure 全部 NOTHING）。
+  //
+  // 真失败的标志：`signal` 以 'turn_end:error' 开头（回合以错误结束）。
   for (const ep of db.prepare(
-    `SELECT * FROM episode WHERE started_at >= ? AND outcome = 'failed' ORDER BY started_at DESC`,
+    `SELECT * FROM episode
+      WHERE started_at >= ? AND outcome = 'failed' AND signal LIKE 'turn_end:error%'
+      ORDER BY started_at DESC`,
   ).all(since)) {
     let attempts = [];
     try { attempts = JSON.parse(ep.attempts || '[]'); } catch { attempts = []; }
