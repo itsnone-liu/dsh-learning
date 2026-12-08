@@ -21,7 +21,8 @@ import { decodeSessionLog, parseEvents } from '../lib/zstd.mjs';
 import { normalizeSession } from './normalize.mjs';
 import {
   upsertEpisode, getCheckpoint, setCheckpoint, recordStage,
-  markFileCollected, collectedPaths,
+  markFileCollected, collectedPaths, collectedFileMeta,
+  markFileFailed, failedPaths,
 } from '../store/db.mjs';
 
 /** Stable machine identity: hostname + /etc/machine-id prefix (survives renames). */
@@ -172,6 +173,8 @@ export function runCollect(db, opts) {
     maxBytes = 40 * 1024 * 1024,
     machine = machineId(),
     sinceTime = null,
+    // 单个文件最多尝试几次（失败后不再试）。毒文件不该每晚都试一遍。
+    maxFileAttempts = 3,
   } = opts;
 
   const files = [];
@@ -187,27 +190,51 @@ export function runCollect(db, opts) {
   //
   // 现在：已采集的**路径**才是判据。checkpoint 保留为辅助信息
   // （记录"读到哪了"，便于人工排查）。
+  //
+  // 2026-12-07 修审阅 #1：路径登记不能一刀切"跳过"。要分三类：
+  //   ① 已完成且不可变 → 跳过（回填的归档会话属于这类）
+  //   ② 仍在增长       → **要再采**（活动会话！第一次采集后新追加的经历
+  //                      不能再丢——实测当前活跃会话首次采集后又长了 937KB）
+  //   ③ 采集失败       → 不登记，允许重试（失败的永久标记"已采集"= 永久丢数据）
+  //
+  // 判据：登记时记了 size；现在 size 变了 → 文件增长了 → 重采。
+  //      增量由 episode_id 去重天然处理（upsertEpisode 判重）。
+  const collected = collectedFileMeta(db, machine);
   const already = collectedPaths(db, machine);
+  // ③ 失败太多次的文件不再重试（毒文件不该每晚都试一遍）。
+  const dead = failedPaths(db, machine, { maxAttempts: maxFileAttempts });
 
   const fresh = [];
   const stale = [];
+  const regrown = [];
   for (const f of files) {
-    if (already.has(f.path)) continue;          // 已采集过 → 跳过（幂等）
+    if (dead.has(f.path)) continue;                   // ③ 失败次数超限 → 跳过
+    const meta = collected.get(f.path);
+    if (meta) {
+      // 已登记。文件是否还在增长？
+      if (Number(meta.size ?? 0) > 0 && f.size > Number(meta.size)) {
+        regrown.push(f);                            // ② 仍在增长 → 重采
+        continue;
+      }
+      continue;                                     // ① 未变化 → 跳过
+    }
     if (sinceTime !== null && f.mtime < sinceTime) {
       stale.push(f);                             // 显式要求只处理某个时间之后
       continue;
     }
+    if (dead.has(f.path)) continue;               // ③ 失败次数超限 → 跳过
     fresh.push(f);
   }
   // 新文件优先（mtime 降序：越新越先）；
   // 旧文件（回填）按 mtime **升序**——从最老的开始补，checkpoint 才能单调前进。
   fresh.sort((a, b) => b.mtime - a.mtime);
   stale.sort((a, b) => a.mtime - b.mtime);
-  const candidates = [...fresh, ...stale];
+  const candidates = [...regrown, ...fresh, ...stale];
 
   const stats = {
     files: 0, episodes: 0, inserted: 0, updated: 0, bytes: 0,
     skipped: [], fresh: fresh.length, stale: stale.length,
+    regrown: regrown.length,
     alreadyCollected: already.size,
   };
   for (const file of candidates) {
@@ -219,12 +246,24 @@ export function runCollect(db, opts) {
     stats.episodes += res.episodes;
     stats.inserted += res.inserted;
     stats.updated += res.updated;
-    if (res.skipped) stats.skipped.push({ path: file.path, reason: res.skipped });
+    if (res.skipped) {
+      stats.skipped.push({ path: file.path, reason: res.skipped });
+      // 2026-12-07 修审阅 #1：**失败不登记**。
+      // 旧实现失败后仍 markFileCollected → 解析失败的文件被永久标记"已采集"
+      // → 那个会话的经历永远拿不到。现在失败单独记（带次数），
+      // 超过上限就不再试——毒文件不该每晚都试一遍。
+      markFileFailed(db, file.path, {
+        machine_id: machine, project: file.projectSlug, reason: res.skipped,
+        mtime: file.mtime, size: file.size,
+      });
+      continue;
+    }
     // Per-project checkpoint: remember how far we've read.
     setCheckpoint(db, machine, file.projectSlug, {
       last_time: file.mtime, last_session: file.dirHint,
     });
     // 显式登记已采集路径——幂等去重的真实判据（checkpoint 只是辅助信息）。
+    // 注意记的是**当前** size：下次文件变大就能识别出"还在增长"。
     markFileCollected(db, file.path, {
       machine_id: machine, project: file.projectSlug,
       mtime: file.mtime, size: file.size, episodes: res.episodes,

@@ -225,9 +225,26 @@ CREATE TABLE IF NOT EXISTS collected_file (
   mtime      REAL,
   size       INTEGER,
   episodes   INTEGER DEFAULT 0,
+  attempts   INTEGER DEFAULT 0,
   collected_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_collected_file_machine ON collected_file(machine_id);
+
+-- 2026-12-07 修审阅 #1：**采集失败的文件必须能重试**。
+-- 旧实现失败时也写 collected_file，于是解析失败的文件被永久标记"已采集"
+-- → 那个会话的经历永远拿不到。现在失败单独记，带尝试次数；
+-- 超过上限（默认 3）就不再重试，免得毒文件每晚都试一遍。
+CREATE TABLE IF NOT EXISTS collected_file_fail (
+  path         TEXT PRIMARY KEY,
+  machine_id   TEXT,
+  project      TEXT,
+  reason       TEXT,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  mtime        REAL,
+  size         INTEGER,
+  last_failed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collected_fail_machine ON collected_file_fail(machine_id);
 `;
 
 export function openStore(dbPath, { readonly = false } = {}) {
@@ -270,6 +287,11 @@ function migrate(db) {
   // origin 的索引**必须在这里建**（它依赖刚补的列）。放在 SCHEMA 里会让老库
   // 在建表阶段就报 "no such column: origin"——实测踩过。
   db.exec("CREATE INDEX IF NOT EXISTS cognition_origin ON cognition(origin, status)");
+  // collected_file.attempts：采集次数（区分"第一次采"与"增长后重采"）。
+  const cfCols = db.prepare('SELECT name FROM pragma_table_info(?)').all('collected_file').map((r) => r.name);
+  if (!cfCols.includes('attempts')) {
+    db.exec("ALTER TABLE collected_file ADD COLUMN attempts INTEGER DEFAULT 0");
+  }
 }
 
 export function getMeta(db, key, fallback = null) {
@@ -451,9 +473,50 @@ export function markFileCollected(db, path, { machine_id = null, project = null,
     `INSERT INTO collected_file(path, machine_id, project, mtime, size, episodes, collected_at)
      VALUES(?,?,?,?,?,?,?)
      ON CONFLICT(path) DO UPDATE SET
+       mtime = excluded.mtime,
+       size = excluded.size,
        episodes = excluded.episodes,
+       attempts = collected_file.attempts + 1,
        collected_at = excluded.collected_at`,
   ).run(path, machine_id, project, mtime, size, episodes, Date.now());
+}
+
+/**
+ * 登记一次**采集失败**——不写 collected_file（失败的文件必须能重试）。
+ *
+ * 2026-12-07 修审阅 #1：旧实现失败时也 markFileCollected，
+ * 于是**解析失败的文件被永久标记为"已采集"** → 那个会话的经历永远拿不到。
+ * 现在失败单独记在 collected_file_fail，带尝试次数与原因，
+ * 超过上限就不再重试（免得毒文件每晚都试一遍）。
+ */
+export function markFileFailed(db, path, { machine_id = null, project = null, reason = '', mtime = 0, size = 0 }) {
+  db.prepare(
+    `INSERT INTO collected_file_fail(path, machine_id, project, reason, attempts, mtime, size, last_failed_at)
+     VALUES(?,?,?,?,1,?,?,?)
+     ON CONFLICT(path) DO UPDATE SET
+       reason = excluded.reason,
+       attempts = collected_file_fail.attempts + 1,
+       last_failed_at = excluded.last_failed_at`,
+  ).run(path, machine_id, project, String(reason ?? '').slice(0, 200), mtime, size, Date.now());
+}
+
+/** 失败次数达上限的文件不再重试（毒文件不该每晚都试）。 */
+export function failedPaths(db, machineId = null, { maxAttempts = 3 } = {}) {
+  const rows = machineId
+    ? db.prepare('SELECT path FROM collected_file_fail WHERE attempts >= ? AND (machine_id = ? OR machine_id IS NULL)').all(maxAttempts, machineId)
+    : db.prepare('SELECT path FROM collected_file_fail WHERE attempts >= ?').all(maxAttempts);
+  return new Set(rows.map((r) => r.path));
+}
+
+/**
+ * 已采集文件的元信息（path → { size, mtime, episodes }）。
+ * 用来判断"文件是否还在增长"——活动会话首次采集后新追加的经历不能再丢。
+ */
+export function collectedFileMeta(db, machineId = null) {
+  const rows = machineId
+    ? db.prepare('SELECT path, size, mtime, episodes FROM collected_file WHERE machine_id = ? OR machine_id IS NULL').all(machineId)
+    : db.prepare('SELECT path, size, mtime, episodes FROM collected_file').all();
+  return new Map(rows.map((r) => [r.path, r]));
 }
 
 export function collectedPaths(db, machineId = null) {
