@@ -20,6 +20,7 @@
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
 import { searchEpisodes } from '../store/db.mjs';
 import { complete } from './llm.mjs';
+import { createHash } from 'node:crypto';
 
 const clip = (s, n) => {
   const x = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -209,14 +210,35 @@ export async function proposeTopicGroups(db, config, { machine_id, completeFn = 
       members: (g.ids ?? []).map((id) => byId.get(String(id))).filter(Boolean),
     }))
     .filter((g) => g.members.length >= 2)
-    .map((g, i) => ({
-      id: `model_topic_${i + 1}`,
+    .map((g) => ({
+      // 2026-12-07 修审阅 #2：id 必须是**稳定指纹**，不是序号。
+      // 旧写法 `model_topic_${i+1}` 是每次重新聚类的序号——这次第 1 组是
+      // "分段生成"，下次可能是"日志规范"，冷却机制会把**不同主题**误判成
+      // "研究过"（实测 model_topic_1 被研究 23 次）。
+      // 指纹 = 成员 id 排序后的哈希 + 实践描述的哈希：同一组主张 → 同一 id。
+      id: topicFingerprint(g),
       machine_id,
       members: g.members,
       practice: g.practice,
       projects: projectsOf(db, g.members),
       tokens: new Set(g.members.flatMap((m) => tokenizeBigram(m.content))),
     }));
+}
+
+/**
+ * 主题的稳定指纹。
+ *
+ * 由两部分构成：
+ *   - 成员 id（排序后）：同一组主张 → 同一 id，与聚类顺序无关
+ *   - 实践描述的词元：成员变了但实践没变时，仍然算同一主题
+ *
+ * 只取前 10 位十六进制——够区分，又不会因成员微调而完全变样。
+ */
+export function topicFingerprint(group) {
+  const ids = group.members.map((m) => m.id).sort().join('|');
+  const tokens = [...new Set(tokenizeBigram(group.practice ?? ''))].sort().join('|');
+  const digest = createHash('sha256').update(`${ids}#${tokens}`).digest('hex');
+  return `model_topic_${digest.slice(0, 10)}`;
 }
 
 /** Projects that a set of claims' evidence actually points at. */
