@@ -2,7 +2,8 @@ import { openStore } from '../store/db.mjs';
 import { decodeSessionLog, parseEvents } from '../lib/zstd.mjs';
 import { normalizeSession } from '../collector/normalize.mjs';
 import { config } from '../config.mjs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const apply = args.includes('--apply');
@@ -18,7 +19,19 @@ const limits = {
   maxEvidenceRefs: config.maxEvidenceRefs,
 };
 
-const files = db.prepare('SELECT path FROM collected_file ORDER BY mtime DESC').all();
+// 扫**全部磁盘日志**，不只是 collected_file 里的——
+// 有 59 条 episode 的源日志在磁盘上但没被登记过（漏登记），只扫已登记的会漏掉它们。
+const roots = [config.sessionsRoot, config.archiveRoot].filter(Boolean);
+const files = [];
+for (const root of roots) {
+  if (!existsSync(root)) continue;
+  for (const entry of readdirSync(root, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile()) continue;
+    if (!String(entry.name).endsWith('.jsonl.zstd')) continue;
+    files.push({ path: join(entry.parentPath ?? entry.path, entry.name) });
+  }
+}
+files.sort((a, b) => (b.path < a.path ? 1 : -1));
 let scanned = 0, fixed = 0;
 for (const f of files) {
   let episodes = [];
