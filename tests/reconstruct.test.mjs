@@ -15,6 +15,7 @@ import test from 'node:test';
 import { openStore } from '../store/db.mjs';
 import {
   RECONSTRUCTION_PROMPT,
+  buildPrompt,
   frameworkBoundary,
   frameworkClaim,
   gatherFacts,
@@ -31,19 +32,38 @@ function mockLlm(payload) {
 }
 
 
-test('事实：程序只给事实，不打分', () => {
+test('材料齐全：四类都在（审阅要求）', () => {
+  // 2026-12-08 按审阅意见：原来只返回 {tension_count, clusters, cognition_count}，
+  // 张力为 0 时模型**看不到任何内容**——没有材料就不可能自主发现重构信号。
   const db = openStore(':memory:', { readonly: false });
   const facts = gatherFacts(db);
-  assert.equal(typeof facts.tension_count, 'number');
+  for (const key of ['experiences', 'cognitions', 'troubles', 'compare']) {
+    assert.ok(Array.isArray(facts[key]), `材料缺 ${key}`);
+  }
   assert.equal(typeof facts.cognition_count, 'number');
   assert.ok(Array.isArray(facts.clusters));
+  db.close();
+});
+
+test('现有认知要进材料（而不是只给一个计数）', () => {
+  const db = openStore(':memory:', { readonly: false });
+  db.prepare(
+    `INSERT INTO cognition(id, kind, scope, machine_id, project, content, evidence_refs,
+       counterexamples, related, supersedes, status, revision, confidence, created_at,
+       updated_at, last_recalled_at, recall_count, retired_reason, origin)
+     VALUES('c1','lesson','user',NULL,NULL,'承接集中在特定价位','[]',NULL,NULL,NULL,
+       'active',1,0.6,?,?,NULL,0,NULL,'induction')`,
+  ).run(Date.now(), Date.now());
+  const facts = gatherFacts(db);
+  assert.ok(facts.cognitions.length >= 1, '认知必须进材料');
+  assert.equal(facts.cognitions[0].content, '承接集中在特定价位');
   db.close();
 });
 
 test('零张力时也能跑（dsl 现状）', () => {
   const db = openStore(':memory:', { readonly: false });
   const facts = gatherFacts(db);
-  assert.equal(facts.tension_count, 0);
+  assert.equal(facts.compare_count, 0);
   const proposal = parseProposal(mockLlm({
     should_reconstruct: true,
     direction: '把反复失败的采集问题看作信号可辨识度问题',
@@ -51,7 +71,7 @@ test('零张力时也能跑（dsl 现状）', () => {
     borrowed_from: '信号检测中的信噪比',
     new_question: '当前采集链的可辨识度下界是多少？',
     how_to_check: '用重复采集的方差估计噪声下界',
-  })(RECONSTRUCTION_PROMPT.replace('{facts}', JSON.stringify(facts)))[0]);
+  })(buildPrompt(facts))[0]);
   assert.ok(proposal, '应能解析出提案');
   assert.deepEqual(validateProposal(proposal), []);
   db.close();

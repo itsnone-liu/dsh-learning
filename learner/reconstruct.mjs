@@ -28,6 +28,14 @@
 
 
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
+import { withProvider, complete } from './llm.mjs';
+
+// 材料规模上限——不是"筛选阈值",是"给模型看多少"的预算。
+// 真正的筛选由模型做。
+const MAX_EXPERIENCES = 12;
+const MAX_COGNITIONS = 24;
+const MAX_COMPARE = 12;
+const MAX_TROUBLES = 12;
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -38,18 +46,32 @@ import { randomUUID } from 'node:crypto';
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {{tension_count: number, clusters: Array, cognition_count: number}}
  */
-export function gatherFacts(db) {
+export function gatherFacts(db, { experiences = null, troubles = null } = {}) {
+  // 2026-12-08 按审阅意见重构：材料组织改成四类（全量，不只张力）。
+  //
+  // 审阅批评（成立）：原来只返回 {tension_count, clusters, cognition_count}——
+  // 张力为 0 时模型只知道"有 N 条认知"，**看不到任何内容**，没有材料就不可能
+  // 自主发现重构信号。而且单个张力（未聚集）被直接丢弃。
+  //
+  // 现在返回：
+  //   experiences —— 实践经历（反复遇到的问题、成功与失败）
+  //   cognitions —— 现有认知（已形成的概念、方法及框架）
+  //   troubles   —— 体系性难题（长期未解决的矛盾与瓶颈）
+  //   compare    —— 值得比较的认知对（**是否矛盾由模型判断**）
+  //
+  // **不排序、不打分**——判断权在模型。
+
   const rows = db.prepare(
     "SELECT src_id, dst_id, weight, note, found_at FROM cognition_rel " +
-    "WHERE relation = 'tensions' AND resolved_at IS NULL",
+    "WHERE relation = 'compare' AND resolved_at IS NULL",
   ).all();
 
-  const tensions = [];
+  const compare = [];
   for (const r of rows) {
     const a = db.prepare("SELECT id, kind, content, counterexamples FROM cognition WHERE id = ?").get(r.src_id);
     const b = db.prepare("SELECT id, kind, content, counterexamples FROM cognition WHERE id = ?").get(r.dst_id);
     if (!a || !b) continue;
-    tensions.push({
+    compare.push({
       src: a.id, dst: b.id, src_kind: a.kind, dst_kind: b.kind,
       src_content: a.content, dst_content: b.content,
       weight: r.weight, note: r.note || '',
@@ -58,18 +80,55 @@ export function gatherFacts(db) {
 
   // 主题聚类：按题面主题词（与 CI 侧 theme_of 同构）
   const topics = new Map();
-  for (const t of tensions) {
+  for (const t of compare) {
     const key = themeOf(t.src_content).slice(0, 12) || '其他';
     if (!topics.has(key)) topics.set(key, []);
     topics.get(key).push(t);
   }
   const clusters = [...topics.entries()]
     .filter(([, v]) => v.length >= 2)
-    .map(([topic, v]) => ({ topic, count: v.length, tensions: v }))
+    .map(([topic, v]) => ({ topic, count: v.length, compare: v }))
     .sort((a, b) => b.count - a.count);
 
-  const cognition = db.prepare("SELECT COUNT(*) AS n FROM cognition").get().n;
-  return { tension_count: tensions.length, clusters, cognition_count: cognition };
+  // 现有认知——按题面主题分组，让模型看到"同一道题下有哪些不同的说法"
+  const cogRows = db.prepare(
+    "SELECT id, kind, content, counterexamples, status FROM cognition " +
+    "WHERE status IN ('active','candidate')",
+  ).all();
+  const byTopic = new Map();
+  for (const r of cogRows) {
+    const key = themeOf(r.content).slice(0, 12) || '其他';
+    if (!byTopic.has(key)) byTopic.set(key, []);
+    byTopic.get(key).push({
+      id: r.id, kind: r.kind, content: r.content,
+      counterexamples: r.counterexamples || '', status: r.status,
+    });
+  }
+  const cognitions = [];
+  for (const items of byTopic.values()) cognitions.push(...items.slice(0, 3));
+
+  // 体系性难题：来自失败且**有失败原因**的 episode——
+  // 那是"现实问题与现有认知体系的矛盾"，比认知节点之间的矛盾更接近创新机制。
+  let troubleRows = [];
+  try {
+    troubleRows = db.prepare(
+      "SELECT episode_id, objective, result, signal FROM episode " +
+      "WHERE outcome = 'failed' AND signal = 'turn_end:error' " +
+      "ORDER BY started_at DESC LIMIT ?",
+    ).all(MAX_TROUBLES);
+  } catch {
+    troubleRows = [];
+  }
+
+  return {
+    compare_count: compare.length,
+    compare: compare.slice(0, MAX_COMPARE),
+    clusters,
+    cognition_count: cogRows.length,
+    cognitions: cognitions.slice(0, MAX_COGNITIONS),
+    experiences: (experiences ?? []).slice(0, MAX_EXPERIENCES),
+    troubles: (troubles ?? troubleRows).slice(0, MAX_TROUBLES),
+  };
 }
 
 /**
@@ -93,15 +152,25 @@ export { tokenizeBigram, jaccard };
 export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大量认知的 Agent。
 现在有一个关键问题要你判断：
 
-# 当前认知体系里未消解的张力
-{facts}
+# 一、现实材料
 
-# 你的任务
+## 实践经历（反复遇到的问题、成功与失败）
+{experiences}
 
-判断**是否值得做一次"认知重构"**——即：跳出现有理解框架，换一个角度重新理解
-一类问题（可能借用其他领域的结构，比如数学、物理学、控制论、信号处理、生物学等）。
+## 现有认知（已经形成的概念、方法及框架）
+{cognitions}
 
-重构的判据（不是清单，是判断依据）：
+## 体系性难题（长期未解决的矛盾与瓶颈）
+{troubles}
+
+## 值得比较的认知对（程序按结构关系筛出的候选，**是否真矛盾由你判断**）
+{compare}
+
+# 二、你的任务
+
+先判断：**现在是否需要一次"抽象/重构"？**
+
+判据（是判断依据，不是清单，也不是必须满足多少次失败才能启动的门槛）：
 - 已有方法经过多次改进，仍然无法解决根本问题
 - 不同问题反复出现相似的失败结构
 - 已有认知之间产生无法消解的矛盾
@@ -109,23 +178,46 @@ export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大
 - 现有理论能够描述现象，却不能解释现象
 - 出现具有较高价值、但原有体系无法处理的新问题
 
-**这些不是硬编码的触发词，也不是必须满足多少次失败才能启动的门槛**，
-而是供你自主判断是否值得开展认知重构的依据。
+**这些不是硬编码的触发词**，而是供你自主判断是否值得开展认知重构的依据。
 有时一个新的重大现象就足以推动认知突破，不必机械等待大量经历。
 
-# 输出（只输出一个 JSON 对象，不要别的）
+**"值得比较的认知对"只是程序按结构关系筛出的候选**——它们**不保证**彼此矛盾。
+是否存在真正的矛盾，由你判断。
 
+**张力只是其中一种信号，不是主要入口。** 真正要面对的是
+**现实问题与现有认知体系之间的矛盾**。
+
+# 三、输出（只输出一个 JSON 对象，不要别的）
+
+如果**不需要**重构：
+{{"should_reconstruct": false, "reason": "为什么现在不必重构"}}
+
+如果**需要**：
 {{
-  "should_reconstruct": true 或 false,
-  "direction": "若为 true：新的理解方向是什么（一句话）",
+  "should_reconstruct": true,
+  "trouble": "触发判断的那个现实问题（用一句话说清）",
+  "direction": "新的理解方向是什么",
   "reason": "为什么值得/不值得",
-  "borrowed_from": "若为 true：你借用了哪个领域的什么结构",
-  "new_question": "若为 true：当前体系推不出的新问题（必填）",
-  "how_to_check": "若为 true：怎么用现有数据检验它（必填）"
+  "borrowed_from": "你借用了哪个领域的什么结构（不是换个说法，是真的结构）",
+  "new_question": "当前体系推不出的新问题（必填）",
+  "how_to_check": "怎么检验它（必填；可以用现有数据，也可以说明需要什么新数据）",
+  "needs_new_data": false,
+  "data_need": "若现有数据不够，需要什么数据来源"
 }}
 
-⚠️ new_question 与 how_to_check 缺失时，这次重构**不算数**——
-一个说不出新问题、也检验不了的框架，只是听起来深刻而已。`;
+`;
+
+export function buildPrompt(facts) {
+  const fmt = (items, limit = 12) => {
+    if (!items || !items.length) return '（无）';
+    return items.slice(0, limit).map((x) => '- ' + JSON.stringify(x)).join('\n');
+  };
+  return RECONSTRUCTION_PROMPT
+    .replace('{experiences}', fmt(facts.experiences))
+    .replace('{cognitions}', fmt(facts.cognitions))
+    .replace('{troubles}', fmt(facts.troubles))
+    .replace('{compare}', fmt(facts.compare));
+}
 
 export function parseProposal(raw) {
   const start = raw.indexOf('{');
@@ -241,4 +333,21 @@ export function persistFramework(db, proposal, opts = {}) {
     'analogy',              // 框架天然是类比重构的产物
   );
   return { action: 'inserted', id, status: 'candidate', claim };
+}
+
+
+/**
+ * 用**任务专属 provider** 调用模型（认知重构 → llmapi/gemini-4-neon）。
+ *
+ * provider 不可用时自动降级到主 provider，并**把降级原因记在返回值里**——
+ * 不能静默地用弱模型做抽象，那等于假装做了重构。
+ *
+ * @param {object} cfg llm 配置
+ * @param {string} prompt
+ * @returns {Promise<{text: string, provider: string, degraded: boolean, reason?: string}>}
+ */
+export async function askWithProvider(cfg, prompt) {
+  const { cfg: useCfg, provider, degraded, reason } = withProvider(cfg, 'reconstruct');
+  const res = await complete(prompt, useCfg);
+  return { text: res.text, provider, degraded, reason, usage: res.usage, model: res.model };
 }

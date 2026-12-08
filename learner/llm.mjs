@@ -70,6 +70,55 @@ export function withModel(cfg, tier) {
   return model ? { ...cfg, model } : cfg;
 }
 
+/**
+ * 按任务分派到**独立 provider**（2026-12-08）。
+ *
+ * 为什么需要：认知重构要走 llmapi 的 gemini-4-neon——那是另一个 endpoint
+ * + 另一把 key，跟百炼不是一套凭据。只换 model 名是不够的。
+ *
+ * 降级：provider 不可用（没配 key / 没配 baseURL）时**回落到主 provider**，
+ * 而不是让整条重构链路挂掉。抽象是低频活动，挂了不值得；
+ * 但更不能因此静默用弱模型——回落要**记下来**。
+ *
+ * @param {object} cfg
+ * @param {string} tier 任务名（reconstruct / research / reflect / extract / digest）
+ * @returns {{cfg: object, provider: string, degraded: boolean}}
+ */
+export function withProvider(cfg, tier) {
+  const name = cfg.providerByTier?.[tier];
+  if (!name) return { cfg: withModel(cfg, tier), provider: 'default', degraded: false };
+
+  const prov = cfg.providers?.[name];
+  if (!prov) {
+    return { cfg: withModel(cfg, tier), provider: 'default', degraded: true,
+             reason: `provider ${name} 未配置` };
+  }
+  const model = cfg.models?.[tier];
+  // 凭据可能来自 env 或 ~/.dsh/.credentials.yaml —— 用同一个解析器，
+  // 别自己写一套只看 env 的检查（那会让 credentials.yaml 里注册的 key 失效）。
+  const resolved = resolveApiKey({
+    apiKey: prov.apiKey,
+    apiKeyEnvCandidates: prov.apiKeyEnvCandidates,
+  });
+  if (!resolved.key) {
+    return { cfg: withModel(cfg, tier), provider: 'default', degraded: true,
+             reason: `provider ${name} 没有可用凭据` };
+  }
+  return {
+    cfg: {
+      ...cfg,
+      baseURL: prov.baseURL,
+      apiKey: resolved.key,
+      apiKeyEnvCandidates: prov.apiKeyEnvCandidates,
+      timeoutMs: prov.timeoutMs ?? cfg.timeoutMs,
+      maxOutputTokens: prov.maxOutputTokens ?? cfg.maxOutputTokens,
+      ...(model ? { model } : {}),
+    },
+    provider: name,
+    degraded: false,
+  };
+}
+
 export class LlmError extends Error {
   constructor(message, { status = 0, body = '' } = {}) {
     super(message);

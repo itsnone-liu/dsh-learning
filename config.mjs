@@ -83,6 +83,30 @@ export const config = {
       // classification task that reasoning actively hurts (see learner/llm.mjs).
       research: process.env.DSH_LEARNING_MODEL_RESEARCH || 'deepseek-v4-pro',
       reflect: process.env.DSH_LEARNING_MODEL_REFLECT || 'deepseek-v4-pro',
+      // 2026-12-08:认知重构用**独立的 provider**——重构要走 llmapi 的
+      // gemini-4-neon(用户点名:"neon 特别善于制造新点子,llmapi 可以用")。
+      //
+      // 为什么单独配 provider 而不是只换 model 名:llmapi 是另一个
+      // endpoint + 另一把 key,跟百炼不是一套凭据。provider 机制让
+      // 不同任务能用不同端点,且**某个 provider 不可用时能降级**,
+      // 而不是整条重构链路挂掉。
+      reconstruct: process.env.DSH_LEARNING_MODEL_RECONSTRUCT || 'gemini-4-neon',
+    },
+    // 2026-12-08:按任务分派的独立 provider。
+    // 每个 provider 有自己的 baseURL / model / key;缺一个就降级到主 provider。
+    providers: {
+      llmapi: {
+        baseURL: process.env.DSH_LEARNING_LLMAPI_BASE_URL || 'https://llmapi.pro/v1',
+        apiKey: process.env.DSH_LEARNING_LLMAPI_API_KEY || '',
+        apiKeyEnvCandidates: (process.env.DSH_LEARNING_LLMAPI_KEY_ENVS || 'LLMAPI_API_KEY').split(','),
+        timeoutMs: int('DSH_LEARNING_LLMAPI_TIMEOUT_MS', 180000),
+        // neon 要的是"想出新点子",不是精确抽取——给足输出预算。
+        maxOutputTokens: int('DSH_LEARNING_LLMAPI_MAX_TOKENS', 2000),
+      },
+    },
+    // 哪个任务用哪个 provider(provider 名必须在 providers 里)
+    providerByTier: {
+      reconstruct: process.env.DSH_LEARNING_PROVIDER_RECONSTRUCT || 'llmapi',
     },
     apiKey: process.env.DSH_LEARNING_API_KEY || '',
     apiKeyEnvCandidates: (process.env.DSH_LEARNING_KEY_ENVS || 'TOKENPLAN_API_KEY,DASHSCOPE_TOKENPLAN_API_KEY,DASHSCOPE_API_KEY').split(','),
