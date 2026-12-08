@@ -186,6 +186,54 @@ export function normalizeSession(events, ctx, limits) {
   return episodes;
 }
 
+/**
+ * 从 turn/end 的 reason 里取出失败详情。
+ *
+ * 2026-12-08：DSH 的 turn/end 有三种形态——
+ *   {kind:'completed'}                 无详情
+ *   {kind:'error', error:{code,message}}  **有详情**
+ *   {kind:'interrupted'}               无详情
+ *
+ * 原来只记 `kind`，把 `error` 整个丢了 → 真失败 episode 的 result/attempts
+ * 都是空的 → 模型拿到这种种子**无从归纳**（实测：100% 输出 NOTHING）。
+ *
+ * 现在把 code + message 记下来，失败才有可归纳的内容。
+ */
+function turnEndErrorText(turnEnd) {
+  if (!turnEnd || turnEnd.kind !== 'error') return '';
+  const err = turnEnd.error;
+  if (!err) return '';
+  const code = String(err.code || '').trim();
+  const message = String(err.message || '').trim();
+  if (!code && !message) return '';
+  return code ? `${code}: ${message}` : message;
+}
+
+/**
+ * 从 turn/end 的 reason 里取出失败详情。
+ *
+ * 2026-12-08：DSH 的 turn/end 有三种形态——
+ *   {kind:'completed'}                    无详情
+ *   {kind:'error', error:{code,message}}  **有详情**
+ *   {kind:'interrupted'}                  无详情
+ *
+ * 原来只存 `kind`，把 `turnEnd.error` 整个丢了——于是真失败 episode 的
+ * result/attempts 都是空的，模型拿到这样的种子**无从归纳**
+ * （实测：研究循环对这类种子 100% 输出 NOTHING）。
+ */
+function failureDetail(turnEnd) {
+  const kind = turnEnd?.kind ?? '';
+  if (kind === 'completed') return '';
+  const err = turnEnd?.error;
+  if (err) {
+    const code = err.code ? String(err.code) : '';
+    const msg = String(err.message ?? '').slice(0, 300);
+    return [code, msg].filter(Boolean).join(' | ');
+  }
+  // interrupted / aborted：DSH 没给详情，只能说明是中断
+  return kind === 'interrupted' ? '会话被中断（无错误详情）' : `turn_end:${kind}`;
+}
+
 function buildEpisode(bucket, ctx, limits, objective) {
   const attempts = bucket.attempts.slice(0, limits.maxAttemptsPerEpisode);
   const failedAttempts = attempts.filter((a) => a.isError === true);
@@ -197,9 +245,10 @@ function buildEpisode(bucket, ctx, limits, objective) {
   else if (failedAttempts.length > 0) outcome = OUTCOME_UNKNOWN;
 
   const lastAssistant = bucket.assistantTexts.at(-1) ?? '';
-  const result = clip(lastAssistant, limits.resultChars)
-    || clip(attempts.at(-1)?.outputHead ?? '', limits.resultChars);
-
+  const failure = failureDetail(bucket.turnEnd);
+  const result = (failure ? `FAILED: ${failure}\n` : '')
+    + (clip(lastAssistant, limits.resultChars)
+       || clip(attempts.at(-1)?.outputHead ?? '', limits.resultChars));
   const evidence = [...new Set(bucket.evidence)].slice(0, limits.maxEvidenceRefs);
 
   const signal = describeSignal(bucket, attempts);
@@ -271,5 +320,17 @@ function describeSignal(bucket, attempts) {
   if (bucket.cwds.length > 1) flags.push(`cwd_changed(${bucket.cwds.length})`);
   if (bucket.errors.length) flags.push(`errors(${bucket.errors.length})`);
   if (bucket.turnEnd?.kind && bucket.turnEnd.kind !== 'completed') flags.push(`turn_end:${bucket.turnEnd.kind}`);
+  // 2026-12-08：**记下失败的原因**。
+  //
+  // 原来只存 `kind`（"error"/"interrupted"），把 `turnEnd.error` 整个丢了——
+  // 于是真失败 episode 的 result/attempts 都是空的，模型拿到这样的种子
+  // **无从归纳**（实测：研究循环对这类种子 100% 输出 NOTHING）。
+  //
+  // DSH 的 reason 里有详情：`{kind:'error', error:{code, message}}`，
+  // message 形如 "429: {...该模型当前访问量过大...}"。
+  if (bucket.turnEnd?.error?.message) {
+    flags.push(`turn_end_msg:${String(bucket.turnEnd.error.message).slice(0, 160).replace(/\s+/g, ' ')}`);
+  }
+  if (bucket.turnEnd?.error?.code) flags.push(`turn_end_code:${bucket.turnEnd.error.code}`);
   return flags.join(' ');
 }
