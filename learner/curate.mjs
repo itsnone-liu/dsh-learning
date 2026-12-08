@@ -21,6 +21,7 @@ import {
   recordStage,
 } from '../store/db.mjs';
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
+import { heuristicTensions, recordHeuristicTension } from './tension.mjs';
 
 export function cognitionId({ kind, scope, machine_id = '', project = '', content }) {
   const h = createHash('sha1')
@@ -238,6 +239,39 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
     signal: decision.reason,
     value: candidate.confidence,
   });
+
+  // 2026-12-07 第 1 步：**张力由归纳过程顺带产出**。
+  //
+  // 设计取舍（用户提问"张力由谁建立"时的答复）：不另开一个"找矛盾"的任务，
+  // 而是**在归纳时如果发现两条认知对不上，就把它报告出来，而不是抹平**。
+  //
+  // 这里是**措辞层**的启发式候选（确定性、可复算）；模型报告的显式矛盾
+  // 走 recordExplicitTension（带 basis 与说明）。
+  //
+  // 失败不能影响主流程——张力是增强，不是前提。
+  try {
+    const candidates = heuristicTensions(db, candidate.content, {
+      scope: candidate.scope,
+      machine_id,
+      project: project ?? '',
+      limit: 3,
+      minConflict: 0.5,
+    });
+    for (const c of candidates) {
+      recordHeuristicTension(db, {
+        src_id: id, dst_id: c.id, conflict: c.conflict,
+        basis: JSON.stringify(candidate.evidence ?? []),
+      });
+    }
+    if (candidates.length) {
+      recordStage(db, {
+        cognition_id: id, stage: 'saved', signal: 'tension_candidates',
+        value: candidates.length,
+      });
+    }
+  } catch {
+    /* 张力检测失败不影响认知入库 */
+  }
   return { action: 'inserted', id, status: decision.status, reason: decision.reason };
 }
 

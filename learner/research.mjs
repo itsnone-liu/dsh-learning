@@ -28,6 +28,42 @@ const clip = (s, n) => {
 // ───────────────────────────── seeds (salience, not triggers) ─────────────────────────────
 
 /**
+ * 把失败的 episode 按"方法指纹"分组。
+ *
+ * 2026-12-07：原实现在 SQL 里用 `json_extract(attempts,'$[0].digest')`——
+ * **只看第 0 个 attempt**。但失败常发生在第 3、5、8 个 attempt 上
+ * （先试别的，最后那个失败），于是同一方法的不同次失败被拆成不同组。
+ *
+ * 实测（真实库 1232 条 failed episode）：
+ *   只看第 0 个 digest  →  14 组重复
+ *   看任一 attempt 的 digest → 320 组重复
+ *
+ * 差 23 倍——这就是 `repeated_failure`（最有认知价值的种子类型）几乎不出场的原因。
+ */
+export function groupFailedByDigest(db, { since = 0 } = {}) {
+  const groups = new Map();
+  for (const ep of db.prepare(
+    `SELECT * FROM episode WHERE started_at >= ? AND outcome = 'failed' ORDER BY started_at DESC`,
+  ).all(since)) {
+    let attempts = [];
+    try { attempts = JSON.parse(ep.attempts || '[]'); } catch { attempts = []; }
+    const digests = new Set();
+    for (const a of attempts) {
+      if (a && typeof a === 'object' && typeof a.digest === 'string' && a.digest.length > 0) {
+        digests.add(a.digest.slice(0, 40));
+      }
+    }
+    if (digests.size === 0) continue;
+    // 一个 episode 可能涉及多个指纹 —— 它对每个指纹都算一次出现
+    for (const d of digests) {
+      if (!groups.has(d)) groups.set(d, []);
+      groups.get(d).push(ep);
+    }
+  }
+  return groups;
+}
+
+/**
  * Pick seeds for one night.
  *
  * Mixture on purpose (review §2): two failure-driven signals and one OPEN sample of
@@ -63,16 +99,21 @@ export function selectSeeds(db, {
   };
 
   // 1. repeated failures: the same fingerprint twice or more (the baseline metric).
-  for (const row of db.prepare(
-    `SELECT substr(json_extract(attempts,'$[0].digest'),1,40) AS d, COUNT(*) AS n, MAX(started_at) AS last
-       FROM episode
-      WHERE started_at >= ? AND outcome = 'failed' AND attempts LIKE '%digest%'
-      GROUP BY d HAVING n >= 2 ORDER BY n DESC LIMIT 20`,
-  ).all(since)) {
-    const ep = db.prepare(
-      `SELECT * FROM episode WHERE started_at >= ? AND attempts LIKE ? ORDER BY started_at DESC LIMIT 1`,
-    ).get(since, `%${row.d}%`);
-    if (ep) push({ kind: 'repeated_failure', ref: ep.episode_id, episode: ep, weight: row.n }, failureCap);
+  //
+  // 2026-12-07 修：原查询用 `json_extract(attempts,'$[0].digest')`——**只看第 0 个
+  // attempt**。但失败往往发生在第 3、5、8 个 attempt 上（先试别的，最后那个失败）。
+  // 实测：按"第 0 个 digest"分组只有 14 个重复组，按"任一 attempt 的 digest"
+  // 分组有 **320 个**——差 23 倍。后果是 `repeated_failure` 这个**最有认知价值**
+  // 的种子类型几乎不出场，研究循环退化成只有 open_sample 与 unexplained_failure。
+  //
+  // 改成：把每个 failed episode 的**全部** attempt digest 展开再分组。
+  const repeated = [...groupFailedByDigest(db, { since }).entries()]
+    .filter(([, rows]) => rows.length >= 2)
+    .sort((a, b) => b[1].length - a[1].length)
+    .slice(0, 20);
+  for (const [, rows] of repeated) {
+    const ep = rows.sort((a, b) => b.started_at - a.started_at)[0];
+    push({ kind: 'repeated_failure', ref: ep.episode_id, episode: ep, weight: rows.length }, failureCap);
   }
 
   // 2. unexplained failures: a turn ended badly and nothing in the store explains it.
