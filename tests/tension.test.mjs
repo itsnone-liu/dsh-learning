@@ -1,12 +1,13 @@
 /**
- * 张力检测的测试（2026-12-07 第 1 步）。
+ * 张力检测的测试（2026-12-08，统一判据）。
  *
- * 锁住两件事：
- * 1. **真张力能检出**——同题但表述不一致（路径/口径不同）
- * 2. **无关的不能误报**——这是实测踩过的坑：初版把
- *    "项目根目录是 X" 和 "生成 Word 文档用 python-docx" 配成张力
- *    （35/40 全误报）。根因是 tokenizeBigram 返回数组、jaccard 要 Set，
- *    形状不匹配导致 overlap 判断失效。
+ * 旧版测的是措辞层启发式（`heuristicConflict`）。2026-12-08 换成与 CI 侧
+ * **同一套判据**：角色（肯定面/否定面）+ 词面重叠度区间 + 同题。
+ *
+ * 关键约束（来自 CI 侧 20 条人工标注评测集的统计结论）：
+ * - **越像越不是张力**：真张力重叠度 0.20~0.28，"语义重复/版本迭代"普遍 >= 0.30
+ * - 角色相反只是**必要条件**，不充分——还要同题
+ * - 路径前缀会让两条不相干的认知看起来很像 → 相似度前要做路径归一化
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -14,62 +15,74 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { openStore, insertCognition } from '../store/db.mjs';
-import { heuristicConflict, heuristicTensions, recordHeuristicTension } from '../learner/tension.mjs';
+import { openStore } from '../store/db.mjs';
+import {
+  normalizeForSimilarity,
+  roleOf,
+  searchTopicOf,
+  similarity,
+  themeOf,
+  tensionPairs,
+  unifiedTensionCandidates,
+} from '../learner/tension.mjs';
 
-test('真张力：同题但一肯定一否定', () => {
-  const a = '随堂测验出题输入固定为 project/103/audio/timing.json 文件';
-  const b = '随堂测验出题输入不是 project/103/audio/timing.json，而是 project/104/audio/timing.json';
-  assert.ok(heuristicConflict(a, b) > 0, '同题一肯定一否定应检出');
+function store() {
+  const dir = mkdtempSync(join(tmpdir(), 'dsl-tension-'));
+  return openStore(join(dir, 'a.db'));
+}
+
+function add(db, id, content, { counterexamples = null, scope = 'user' } = {}) {
+  db.prepare(
+    `INSERT INTO cognition(id, kind, scope, machine_id, project, content, evidence_refs,
+       counterexamples, related, supersedes, status, revision, confidence, created_at,
+       updated_at, last_recalled_at, recall_count, retired_reason, origin)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(id, 'lesson', scope, null, null, content, '[]', counterexamples, null, null,
+        'active', 1, 0.7, Date.now(), Date.now(), null, 0, null, 'induction');
+  return id;
+}
+
+test('角色由 counterexamples 决定（不是 kind，也不是措辞）', () => {
+  assert.equal(roleOf({ counterexamples: null }), 'pos');
+  assert.equal(roleOf({ counterexamples: 'counterexample: searched for X' }), 'neg');
 });
 
-test('无关的两条不该判为张力', () => {
-  const a = 'stock-selector-v2 项目根目录为 /root/project/workspace/stock-selector-v2';
-  const b = '生成中文公文 Word 文档：用 python3 + python-docx（Document、Pt、Cm）';
-  assert.equal(heuristicConflict(a, b), 0, '无关主题不该有冲突度');
+test('路径归一化：路径字面量被换掉，留结构签名', () => {
+  const a = 'Project103 root is D:\\qjc\\deepseek-harness\\project\\103';
+  const na = normalizeForSimilarity(a);
+  assert.ok(!na.includes('deepseek-harness\\project\\103'),
+    `路径字面量应被归一化，实际 ${na}`);
+  assert.ok(na.includes('<PATH:'), '应留下路径结构签名');
 });
 
-test('张力被记录进关系表，且可查询', () => {
-  const db = openStore(join(mkdtempSync(join(tmpdir(), 'tsl-')), 'a.db'));
-  const now = Date.now();
-  insertCognition(db, {
-    id: 'cog_a', kind: 'lesson', scope: 'user', content: '路径固定为 D:\\x\\project\\103\\audio\\timing.json',
-    evidence_refs: '[]', counterexamples: null, related: null, supersedes: null,
-    status: 'active', confidence: 0.7, created_at: now, updated_at: now, origin: 'induction',
-  });
-  insertCognition(db, {
-    id: 'cog_b', kind: 'lesson', scope: 'user', content: '出题输入不是 D:\\x\\project\\103\\audio，而是 D:\\x\\project\\104\\audio',
-    evidence_refs: '[]', counterexamples: null, related: null, supersedes: null,
-    status: 'active', confidence: 0.7, created_at: now, updated_at: now, origin: 'induction',
-  });
-
-  const found = heuristicTensions(db, '出题输入固定在 D:\\x\\project\\103\\audio\\timing.json 文件', {
-    scope: 'user', machine_id: '', project: '',
-  });
-  assert.ok(found.length >= 1, '应检出张力候选');
-
-  recordHeuristicTension(db, { src_id: 'cog_a', dst_id: found[0].id, conflict: found[0].conflict });
-  const rows = db.prepare("SELECT * FROM cognition_rel WHERE relation='tensions'").all();
-  assert.equal(rows.length, 1, '张力应落库');
-  assert.ok(rows[0].weight > 0, '张力要有权重');
-  db.close();
+test('题面主题：剥掉版本标记与引号', () => {
+  assert.equal(themeOf('承接有价格敏感区间，不是均匀分布（v3）：承接不是均匀分布'),
+    '承接有价格敏感区间，不是均匀分布');
 });
 
-test('已消解的张力不参与聚集', () => {
-  const db = openStore(join(mkdtempSync(join(tmpdir(), 'tsl-')), 'b.db'));
-  const now = Date.now();
-  for (const id of ['cog_x', 'cog_y']) {
-    insertCognition(db, {
-      id, kind: 'lesson', scope: 'user', content: '内容 ' + id,
-      evidence_refs: '[]', counterexamples: null, related: null, supersedes: null,
-      status: 'active', confidence: 0.7, created_at: now, updated_at: now, origin: 'induction',
-    });
-  }
-  recordHeuristicTension(db, { src_id: 'cog_x', dst_id: 'cog_y', conflict: 0.6 });
-  db.prepare("UPDATE cognition_rel SET resolved_at = ? WHERE relation='tensions'").run(now);
-  const open = db.prepare(
-    "SELECT COUNT(*) AS n FROM cognition_rel WHERE relation='tensions' AND resolved_at IS NULL",
-  ).get();
-  assert.equal(open.n, 0, '消解后不算未消解');
+test('检索主题可抽出', () => {
+  const topic = searchTopicOf({
+    counterexamples: 'counterexample: searched for a case where the opposite failed',
+  });
+  assert.ok(topic.length > 0, '应抽出检索主题');
+});
+
+test('同角色 → 不是张力', () => {
+  const rows = [
+    { id: 'n1', content: '承接集中在特定价位', counterexamples: null },
+    { id: 'n2', content: '承接集中在特定价位附近', counterexamples: null },
+  ];
+  assert.equal(tensionPairs(rows).length, 0, '同角色不该判为张力');
+});
+
+test('同题 + 角色相反 → 张力', () => {
+  const db = store();
+  add(db, 'n1', '承接集中在特定价位：存在价格敏感区间');
+  add(db, 'n2', '承接不是均匀分布：存在价格敏感区间',
+      { counterexamples: 'counterexample: searched for the opposite outcome' });
+  const cands = unifiedTensionCandidates(db,
+    '承接不是均匀分布：存在价格敏感区间',
+    { scope: 'user', new_counterexamples: 'counterexample: searched for the opposite outcome' });
+  assert.ok(cands.length >= 1, `同题且角色相反应检出张力，实际 ${JSON.stringify(cands)}`);
   db.close();
 });

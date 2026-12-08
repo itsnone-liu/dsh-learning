@@ -21,7 +21,7 @@ import {
   recordStage,
 } from '../store/db.mjs';
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
-import { heuristicTensions, recordHeuristicTension } from './tension.mjs';
+import { unifiedTensionCandidates, recordHeuristicTension } from './tension.mjs';
 
 export function cognitionId({ kind, scope, machine_id = '', project = '', content }) {
   const h = createHash('sha1')
@@ -250,12 +250,11 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
   //
   // 失败不能影响主流程——张力是增强，不是前提。
   try {
-    const candidates = heuristicTensions(db, candidate.content, {
+    const candidates = unifiedTensionCandidates(db, candidate.content, {
       scope: candidate.scope,
       machine_id,
       project: project ?? '',
       limit: 3,
-      minConflict: 0.5,
     });
     for (const c of candidates) {
       recordHeuristicTension(db, {
