@@ -12,7 +12,7 @@
  */
 import { complete, LlmError, isContentBlocked, withModel } from './llm.mjs';
 import { RESEARCHER_SYSTEM, renderCognition } from './prompts.mjs';
-import { parseResearch, KIND_MAX_CHARS } from './parse.mjs';
+import { parseResearch, KIND_MAX_CHARS, ORIGINS, DEFAULT_ORIGIN } from './parse.mjs';
 import { applyCandidate } from './curate.mjs';
 import { renderEpisodeCompact } from './sessionize.mjs';
 import {
@@ -366,7 +366,14 @@ export function applyConclusion(db, seed, conclusion) {
     confidence: Math.max(0, Math.min(1, Number(conclusion.confidence ?? 0.6))),
     content: content.length > maxChars ? `${content.slice(0, maxChars - 1)}…` : content,
     evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.map(String) : [],
+    // 第 0 步：来源维度。framework 天然是 analogy（类比重构的产物），
+    // 其他 kind 默认 induction。显式标注的 origin 优先——它让召回时能区分
+    // "从我们经验里长出来的"和"从别处借来的结构"。
+    origin: ORIGINS.has(conclusion.origin) ? conclusion.origin
+      : (kind === 'framework' ? 'analogy' : DEFAULT_ORIGIN),
   };
+  // framework 的硬判据：必须推出一个当前体系推不出的、可检验的新问题。
+  if (conclusion.new_question) candidate.new_question = String(conclusion.new_question).slice(0, 400);
   // Boundary and counterexample are part of the claim, not decoration (review §1).
   if (conclusion.boundary) candidate.boundary = String(conclusion.boundary).slice(0, 300);
   if (conclusion.counterexample) candidate.counterexample = String(conclusion.counterexample).slice(0, 300);

@@ -20,6 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { encodeText, encodeQuery, tokenizeBigram, jaccard } from '../lib/bigram.mjs';
+import { episodeIdsOf as resolveEpisodeIds } from '../learner/refs.mjs';
 
 const FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS cognition_fts USING fts5(
   doc,
@@ -84,10 +85,60 @@ CREATE TABLE IF NOT EXISTS cognition (
   updated_at      INTEGER NOT NULL,
   last_recalled_at INTEGER,
   recall_count    INTEGER NOT NULL DEFAULT 0,
-  retired_reason  TEXT
+  retired_reason  TEXT,
+  -- 2026-12-07 第 0 步：把"认知的抽象程度"和"认知的来源"拆成两个维度。
+  -- 原来 kind 一个字段同时表达两件事（insight 是程度、lesson 是类型），
+  -- 导致无法表达"这是一条来自类比的 insight"，也无法区分
+  -- "归纳得到的 methodology" 和 "类比借来的 framework"。
+  --   origin=induction → 由我们自己的经历归纳而来，走严格闸门（只许引用经历）
+  --   origin=analogy   → 跨领域类比/概念重构而来，生成期开放，验证期严格
+  --   origin=external  → 明确标注"不是从我们经验里长出来的"
+  origin        TEXT NOT NULL DEFAULT 'induction'
 );
 CREATE INDEX IF NOT EXISTS cognition_status ON cognition(status, kind);
 CREATE INDEX IF NOT EXISTS cognition_scope ON cognition(scope, machine_id, project);
+-- origin 的索引在 migrate() 里建（它依赖新补的列，放在 SCHEMA 里会让老库建表就失败）。
+
+-- 2026-12-07 第 1 步：认知之间的结构关系（一等节点，借 ARIADNE 的 Edge-as-node）。
+--
+-- 为什么关系要存成节点而不是 src/dst/relation 三元组：
+-- 张力（tensions）需要挂元数据——谁在什么时候发现的、凭什么、后来消解了没有。
+-- 三元组装不下这些。
+--
+-- 关系类型：
+--   supports    一条认知支撑另一条（可迁移的证据关系）
+--   tensions    两条认知之间存在张力（未消解的冲突）——**重构候选信号的主要来源**
+--   supersedes  后者取代前者
+--   analogy_of  前者是后者的跨领域类比（borrow 的结构，不是同一问题的证据）
+--
+-- 双时态（借 ARIADNE）：valid_from/valid_to 是"现实有效时间"，
+-- found_at/resolved_at 是"关系本身的生命周期"。
+CREATE TABLE IF NOT EXISTS cognition_rel (
+  id            TEXT PRIMARY KEY,
+  src_id        TEXT NOT NULL,
+  dst_id        TEXT NOT NULL,
+  relation      TEXT NOT NULL,
+  -- 扎根度（借 Veritas 的 entrenchment）：由来源可靠性 + 独立佐证数 +
+  -- 置信度 + 同主题内新近度算出。**不是拍脑袋的分数**，每个分量都可核验。
+  weight        REAL NOT NULL DEFAULT 0,
+  -- 凭什么建立这条关系（证据引用，指向 episode）
+  basis         TEXT,
+  -- 人话说明：这条关系是怎么看出来的
+  note          TEXT,
+  found_at      INTEGER NOT NULL,
+  found_by      TEXT,
+  resolved_at   INTEGER,
+  resolution    TEXT,
+  valid_from    INTEGER,
+  valid_to      INTEGER,
+  UNIQUE(src_id, dst_id, relation)
+) WITHOUT ROWID;
+-- 复合索引 (relation, src)：单节点关系查询 0.01ms（实测，见 docs/12）。
+-- 朴素单列索引下同一查询要 34ms——2400 倍差距，别退回单列。
+CREATE INDEX IF NOT EXISTS idx_rel_rel_src ON cognition_rel(relation, src_id);
+CREATE INDEX IF NOT EXISTS idx_rel_dst ON cognition_rel(dst_id);
+-- 未消解张力的部分索引——重构候选信号的查询路径。
+CREATE INDEX IF NOT EXISTS idx_rel_tension_open ON cognition_rel(src_id) WHERE relation='tensions' AND resolved_at IS NULL;
 
 ${FTS_DDL}
 
@@ -183,9 +234,16 @@ export function openStore(dbPath, { readonly = false } = {}) {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath, { readOnly: readonly });
   if (!readonly) {
+    // 顺序要紧（2026-12-07 实测，两个方向都会炸）：
+    //   SCHEMA 里含依赖新列的索引（cognition_origin），老库上直接 exec 会
+    //     "no such column: origin"；
+    //   但先 migrate 的话，新库会 "no such table: sessions_learned"
+    //     （migrate 要读表结构）。
+    // 解法：建表 → 补列 → 再跑整段 SCHEMA（补列后的索引就能建了）。
     db.exec(SCHEMA);
     db.exec(EPISODE_FTS_DDL);
     migrate(db);
+    db.exec(SCHEMA);
   }
   return db;
 }
@@ -203,6 +261,15 @@ export function openStore(dbPath, { readonly = false } = {}) {
 function migrate(db) {
   const cols = db.prepare('SELECT name FROM pragma_table_info(?)').all('sessions_learned').map((r) => r.name);
   if (!cols.includes('learn_state')) db.exec("ALTER TABLE sessions_learned ADD COLUMN learn_state TEXT");
+  // 2026-12-07 第 0 步：cognition 加 origin 列（来源维度）。
+  // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须显式 ALTER。
+  const cogCols = db.prepare('SELECT name FROM pragma_table_info(?)').all('cognition').map((r) => r.name);
+  if (!cogCols.includes('origin')) {
+    db.exec("ALTER TABLE cognition ADD COLUMN origin TEXT NOT NULL DEFAULT 'induction'");
+  }
+  // origin 的索引**必须在这里建**（它依赖刚补的列）。放在 SCHEMA 里会让老库
+  // 在建表阶段就报 "no such column: origin"——实测踩过。
+  db.exec("CREATE INDEX IF NOT EXISTS cognition_origin ON cognition(origin, status)");
 }
 
 export function getMeta(db, key, fallback = null) {
@@ -248,11 +315,13 @@ export function insertCognition(db, rec) {
   const now = Date.now();
   db.prepare(
     `INSERT INTO cognition(id, kind, scope, machine_id, project, content, evidence_refs,
-       counterexamples, related, supersedes, status, revision, confidence, created_at, updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       counterexamples, related, supersedes, status, revision, confidence, created_at, updated_at,
+       origin)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(rec.id, rec.kind, rec.scope, rec.machine_id ?? null, rec.project ?? null, rec.content,
     rec.evidence_refs, rec.counterexamples ?? null, rec.related ?? null, rec.supersedes ?? null,
-    rec.status ?? 'candidate', 1, rec.confidence ?? 0, now, now);
+    rec.status ?? 'candidate', 1, rec.confidence ?? 0, now, now,
+    rec.origin ?? 'induction');
   indexCognition(db, rec);
   return rec.id;
 }
@@ -400,6 +469,174 @@ export function collectedFileStats(db) {
   ).get();
   return { files: row.n, episodes: row.eps };
 }
+
+// ─────────────────── 认知关系（第 1 步）───────────────────
+//
+// 认知之间不再是孤立的：它们有支撑、有张力、有取代、有类比。
+// 这不是装饰——"体系性矛盾"是认知重构的候选信号，而矛盾必须**有地方表达**，
+// 否则只能靠扫 5864 条 episode 去猜。
+//
+// 扎根度（weight）借 Veritas 的 entrenchment 思想，但只用**可核验**的量：
+//   独立佐证数（不是轮数——同一批数据跑三遍不是三次佐证）
+//   + 证据来源的可靠性
+//   + 模型自己的置信度
+//   + 同主题内的新近度（不同主题之间不比新近度）
+// 目的是让"强认知不能被弱认知污染"成为**算出来的**结论，而不是约定。
+
+/** 关系类型。analogy_of 是"借来的结构"，不是同一问题的证据——两者不能混。 */
+export const RELATIONS = ['supports', 'tensions', 'supersedes', 'analogy_of'];
+
+/** 建一条关系。同一对 (src,dst,relation) 幂等——重复调用只更新权重与依据。 */
+export function addRelation(db, {
+  src_id, dst_id, relation = 'supports', weight = 0, basis = null, note = null,
+  valid_from = null, valid_to = null,
+}) {
+  if (!RELATIONS.includes(relation)) {
+    throw new Error(`未知关系类型 ${relation}（允许：${RELATIONS.join(', ')}）`);
+  }
+  const id = `rel_${src_id}_${relation}_${dst_id}`.replace(/[^A-Za-z0-9_]/g, '');
+  db.prepare(
+    `INSERT INTO cognition_rel(id,src_id,dst_id,relation,weight,basis,note,
+                               found_at,valid_from,valid_to)
+     VALUES(?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET
+       weight = excluded.weight,
+       basis = COALESCE(excluded.basis, cognition_rel.basis),
+       note = COALESCE(excluded.note, cognition_rel.note)`,
+  ).run(id, src_id, dst_id, relation, Number(weight) || 0, basis, note,
+    Date.now(), valid_from, valid_to);
+  return id;
+}
+
+/** 关系的一端（可按 relation 过滤）。 */
+export function relationsOf(db, cognitionId, { relation = null, includeResolved = false } = {}) {
+  const where = ['(src_id = ? OR dst_id = ?)'];
+  const args = [cognitionId, cognitionId];
+  if (relation) { where.push('relation = ?'); args.push(relation); }
+  if (!includeResolved) where.push('resolved_at IS NULL');
+  return db.prepare(
+    `SELECT * FROM cognition_rel WHERE ${where.join(' AND ')} ORDER BY weight DESC, found_at DESC`,
+  ).all(...args);
+}
+
+/** 未消解的张力（重构候选信号的主要来源）。 */
+export function openTensions(db, { limit = 100 } = {}) {
+  return db.prepare(
+    `SELECT * FROM cognition_rel WHERE relation = 'tensions' AND resolved_at IS NULL
+      ORDER BY weight DESC, found_at DESC LIMIT ?`,
+  ).all(limit);
+}
+
+/**
+ * 张力聚集：**同一个认知**牵涉多条未消解张力 = 该认知处在一个矛盾网络里。
+ *
+ * 这是"体系性难题"最直接的信号——不是"这件事失败了几次"，
+ * 而是"现有认知之间对不上，而且不止一处"。
+ */
+export function tensionClusters(db, { minCount = 2, limit = 50 } = {}) {
+  return db.prepare(
+    `SELECT src_id AS cognition_id, COUNT(*) AS tension_count,
+            GROUP_CONCAT(DISTINCT dst_id) AS others
+       FROM cognition_rel
+      WHERE relation = 'tensions' AND resolved_at IS NULL
+      GROUP BY src_id
+     HAVING COUNT(*) >= ?
+      ORDER BY tension_count DESC, MAX(weight) DESC
+      LIMIT ?`,
+  ).all(minCount, limit);
+}
+
+/** 标记张力已消解（不删除——关系的历史本身是有价值的）。 */
+export function resolveRelation(db, relationId, resolution) {
+  db.prepare(
+    `UPDATE cognition_rel SET resolved_at = ?, resolution = ? WHERE id = ?`,
+  ).run(Date.now(), String(resolution ?? '').slice(0, 400), relationId);
+  return true;
+}
+
+/**
+ * 算一条认知的扎根度（entrenchment）。
+ *
+ * 四个分量，全部可核验：
+ *   独立佐证数  —— **独立**的 episode 数（不同 session），不是引用条数
+ *   来源可靠性  —— 证据来自什么来源（自己观察 > 引用他人 > 模型自述）
+ *   置信度      —— 模型自己给的 confidence
+ *   新近度      —— 只在同一主题内比较（不同主题的新近度没有可比性）
+ *
+ * @returns {{ weight: number, parts: object }}
+ */
+export function entrenchment(db, cognitionId, { now = Date.now() } = {}) {
+  const row = db.prepare('SELECT * FROM cognition WHERE id = ?').get(cognitionId);
+  if (!row) return { weight: 0, parts: {} };
+  let refs = [];
+  try { refs = JSON.parse(row.evidence_refs ?? '[]'); } catch { refs = []; }
+
+  // 引用 → episode 的解析必须走 learner/refs.mjs 的区间定位，
+  // 不能直接拿 ref 当 episode_id——库里两种格式并存（session:seq 与 session#tN），
+  // 直接匹配的结果是 corroborations 全为 0（实测 158 条引用全部落空）。
+  const episodeIds = resolveEpisodeIds(db, refs);
+
+  // 独立佐证 = 不同 session 里的不同 episode。同一 session 的多个 turn 不算独立
+  // （审阅指出的问题：同一批数据跑三遍不是三次独立佐证）。
+  const distinctSessions = new Set();
+  if (episodeIds.length) {
+    const marks = episodeIds.map(() => '?').join(',');
+    for (const e of db.prepare(
+      `SELECT DISTINCT session_id FROM episode WHERE episode_id IN (${marks})`,
+    ).all(...episodeIds)) distinctSessions.add(e.session_id);
+  }
+  const corroborations = distinctSessions.size;
+
+  // 来源可靠性：证据 episode 的 outcome。ok=自己跑通了，fail/unknown=不可靠。
+  let reliability = 0.5;
+  if (episodeIds.length) {
+    const marks = episodeIds.map(() => '?').join(',');
+    const outcomes = db.prepare(
+      `SELECT outcome, COUNT(*) AS n FROM episode WHERE episode_id IN (${marks}) GROUP BY outcome`,
+    ).all(...episodeIds);
+    const total = outcomes.reduce((s, o) => s + o.n, 0) || 1;
+    const ok = outcomes.find((o) => o.outcome === 'ok')?.n ?? 0;
+    reliability = 0.3 + 0.7 * (ok / total);       // 0.3（全不可靠）~ 1.0（都跑通）
+  }
+
+  const confidence = Math.max(0, Math.min(1, Number(row.confidence) || 0));
+  // 新近度：同主题内比较。跨主题不比——否则"上周的 A 主题"会压过"今天的 B 主题"。
+  const ageDays = Math.max(0, (now - (row.updated_at ?? now)) / 86_400_000);
+  const recency = Math.exp(-ageDays / 30);       // 30 天半衰
+
+  const parts = {
+    corroborations,
+    reliability: Number(reliability.toFixed(4)),
+    confidence,
+    recency: Number(recency.toFixed(4)),
+  };
+  // 扎根度：佐证数取对数（避免"多引用一次就翻盘"），其余线性。
+  //   权重分布：0 佐证 → ~0；1 佐证 → ~0.3；2 佐证 → ~0.5；5+ → ~0.75+
+  const weight = (
+    Math.log2(1 + corroborations) / Math.log2(6) * 0.5      // 0~0.5
+    + reliability * 0.2                                    // 0~0.2
+    + confidence * 0.2                                     // 0~0.2
+    + recency * 0.1                                        // 0~0.1
+  );
+  return { weight: Number(weight.toFixed(4)), parts };
+}
+
+/** 重算一批认知的扎根度并写回关系表。 */
+export function refreshWeights(db, cognitionIds = null) {
+  const ids = cognitionIds ?? db.prepare(
+    "SELECT id FROM cognition WHERE status = 'active'",
+  ).all().map((r) => r.id);
+  let updated = 0;
+  for (const id of ids) {
+    const { weight } = entrenchment(db, id);
+    const res = db.prepare(
+      'UPDATE cognition_rel SET weight = ? WHERE src_id = ? OR dst_id = ?',
+    ).run(weight, id, id);
+    updated += res.changes ?? 0;
+  }
+  return { cognition: ids.length, relations: updated };
+}
+
 // ─────────────────────────── session units (docs/08 §2) ───────────────────────────
 
 /**

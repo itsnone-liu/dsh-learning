@@ -15,10 +15,32 @@ export const KINDS = new Set(['env_fact', 'procedure', 'preference', 'lesson', '
  * longer body because a generalisation needs its boundary and its counterexample —
  * 300 chars cannot hold "this holds here, not there, and here is the case that broke
  * the earlier version".
+ *
+ * 2026-12-07 加 `framework`：**与方法论并列，不是更高一层**。
+ *   methodology —— 由**归纳**得来（跨经历关联 + 验证），门槛是 3+ session 或 2+ 项目
+ *   framework   —— 由**类比/概念重构**得来（跨领域借用 + 结构映射），
+ *                  门槛是"能推出当前体系推不出的、且可被数据检验的问题"
+ * 两者相辅相成：框架是方法论的基础，方法论是框架的应用。
+ * 两者**不能互相替代**——framework 不能因为"有 3 个 session 支持"就 active
+ * （那是 methodology 的门槛），methodology 也不能因为"来自类比"就 active。
  */
-export const ABSTRACT_KINDS = new Set(['insight', 'methodology']);
+export const ABSTRACT_KINDS = new Set(['insight', 'methodology', 'framework']);
 export const ALL_KINDS = new Set([...KINDS, ...ABSTRACT_KINDS]);
-export const KIND_MAX_CHARS = { insight: 800, methodology: 1200 };
+export const KIND_MAX_CHARS = { insight: 800, methodology: 1200, framework: 1200 };
+
+/**
+ * 认知的**来源**（第 0 步新增维度，与 kind 正交）。
+ *
+ *   induction —— 由我们自己的经历归纳而来。走严格闸门：只许引用经历。
+ *   analogy   —— 跨领域类比/概念重构而来。**生成期开放**（可以借用模型权重里的
+ *                其他领域知识），**验证期严格**（必须过"新问题可检验"判据）。
+ *   external  —— 明确标注"这不是从我们经验里长出来的"（如外部资料整理）。
+ *
+ * 这个维度是"假设和概念的生成应该尽量开放，证据和结论的验证应该保持严格"
+ * 这条原则在代码里的落点：origin 决定生成期能用什么，status 决定验证期怎么算。
+ */
+export const ORIGINS = new Set(['induction', 'analogy', 'external']);
+export const DEFAULT_ORIGIN = 'induction';
 export const SCOPES = new Set(['machine', 'project', 'user']);
 export const OPS = new Set(['ADD', 'EDIT', 'MERGE', 'RETIRE']);
 

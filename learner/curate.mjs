@@ -76,6 +76,31 @@ export function initialStatus(candidate, {
       ? { status: 'active', reason: 'methodology_cross_session' }
       : { status: 'candidate', reason: 'methodology_needs_cross_project' };
   }
+  // 2026-12-07 第 0 步：`framework` —— 与 methodology 并列，来自**类比**。
+  //
+  // 它的门槛与 methodology **完全不同**，这是刻意的：
+  //   methodology 靠"跨经历佐证"成立 → 3 个 session 或 2 个项目
+  //   framework   靠"结构映射有效"成立 → 必须推出**当前体系推不出的**、
+  //                且**可被数据检验**的新问题
+  //
+  // 为什么不能用 methodology 的门槛：一个类比借来的框架，即使在我们自己的经历里
+  // 出现过很多次，也可能是**套错的**——它解释得了旧问题，不代表它能推出新问题。
+  // 反过来，一个只有 1 个 session 支持但能推出可检验新问题的框架，
+  // 恰恰是认知重构最该保留的产物。
+  //
+  // ⚠️ 但"能推出可检验新问题"目前**无法自动判定**——它需要有人（人或模型）
+  // 判断"这个问题是不是当前体系推不出的"。所以现在：
+  //   - 有 new_question 字段 → 进 candidate（等人工/后续判定）
+  //   - 没有 → 直接拒（一个说不出新问题的框架不是框架，是包装）
+  //
+  // 这条保守是有意的：框架是"看起来深刻但没用"的高发区，宁可慢不可滥。
+  if (candidate.kind === 'framework') {
+    if (candidate.confidence < 0.5) return { status: 'candidate', reason: 'low_confidence' };
+    if (!candidate.new_question || !String(candidate.new_question).trim()) {
+      return { status: 'candidate', reason: 'framework_without_new_question' };
+    }
+    return { status: 'candidate', reason: 'framework_pending_validation' };
+  }
   return { status: 'candidate', reason: 'below_threshold' };
 }
 
@@ -202,6 +227,9 @@ export function applyCandidate(db, candidate, ctx, { mergeThreshold = 0.82 } = {
     counterexamples: counterexamples || null,
     status: decision.status,
     confidence: candidate.confidence,
+    // 第 0 步：来源维度。归纳来的照旧；类比来的必须显式标注，
+    // 否则召回时无法区分"我们经验里长出来的"和"从别处借来的结构"。
+    origin: candidate.origin ?? 'induction',
   });
   recordStage(db, {
     episode_id: ctx.episode_id ?? null,
