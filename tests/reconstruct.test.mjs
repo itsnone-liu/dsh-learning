@@ -1,0 +1,99 @@
+/**
+ * 认知重构触发器（2026-12-08）。
+ *
+ * 与 CI 侧 `tests/test_v3_reconstruct.py` **同一套判据**。
+ *
+ * 锁住分工原则：**程序提供事实，模型决定方向**。
+ * - 程序只给事实（张力、未消解张力、认知内容、聚集），不排序不打分
+ * - 模型输出必须通过校验：缺 new_question / how_to_check 就不算合格的框架
+ * - **零张力时也要能跑**——dsl 当前没有张力信号，但"一个重大现象就足以
+ *   推动认知突破"，触发器不能因为没有张力就拒绝工作
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { openStore } from '../store/db.mjs';
+import {
+  RECONSTRUCTION_PROMPT,
+  frameworkBoundary,
+  frameworkClaim,
+  gatherFacts,
+  parseProposal,
+  persistFramework,
+  validateProposal,
+} from '../learner/reconstruct.mjs';
+
+function mockLlm(payload) {
+  return (prompt) => {
+    assert.ok(prompt.includes('张力'), '提示词要带上事实');
+    return [JSON.stringify(payload), { total_tokens: 50 }];
+  };
+}
+
+
+test('事实：程序只给事实，不打分', () => {
+  const db = openStore(':memory:', { readonly: false });
+  const facts = gatherFacts(db);
+  assert.equal(typeof facts.tension_count, 'number');
+  assert.equal(typeof facts.cognition_count, 'number');
+  assert.ok(Array.isArray(facts.clusters));
+  db.close();
+});
+
+test('零张力时也能跑（dsl 现状）', () => {
+  const db = openStore(':memory:', { readonly: false });
+  const facts = gatherFacts(db);
+  assert.equal(facts.tension_count, 0);
+  const proposal = parseProposal(mockLlm({
+    should_reconstruct: true,
+    direction: '把反复失败的采集问题看作信号可辨识度问题',
+    reason: '同一堵墙撞了很多次',
+    borrowed_from: '信号检测中的信噪比',
+    new_question: '当前采集链的可辨识度下界是多少？',
+    how_to_check: '用重复采集的方差估计噪声下界',
+  })(RECONSTRUCTION_PROMPT.replace('{facts}', JSON.stringify(facts)))[0]);
+  assert.ok(proposal, '应能解析出提案');
+  assert.deepEqual(validateProposal(proposal), []);
+  db.close();
+});
+
+test('缺 new_question 的提案被拒', () => {
+  const proposal = { should_reconstruct: true, direction: 'x', reason: 'y',
+                     borrowed_from: 'z', new_question: '', how_to_check: 'w' };
+  const problems = validateProposal(proposal);
+  assert.ok(problems.length > 0);
+  assert.ok(problems.some((x) => x.includes('new_question')));
+});
+
+test('缺 how_to_check 的提案被拒', () => {
+  const proposal = { should_reconstruct: true, direction: 'x', reason: 'y',
+                     borrowed_from: 'z', new_question: 'q', how_to_check: '' };
+  const problems = validateProposal(proposal);
+  assert.ok(problems.some((x) => x.includes('how_to_check')));
+});
+
+test('模型可以判断"不必重构"', () => {
+  const proposal = { should_reconstruct: false, direction: '', reason: '张力只是边界清晰',
+                     borrowed_from: '', new_question: '', how_to_check: '' };
+  assert.deepEqual(validateProposal(proposal), []);
+});
+
+test('framework 落库只能是 candidate', () => {
+  const db = openStore(':memory:', { readonly: false });
+  const r = persistFramework(db, {
+    should_reconstruct: true,
+    direction: '把承接看作价格敏感的需求曲线',
+    reason: '前提错了',
+    borrowed_from: '经济学中的需求弹性',
+    new_question: '承接强度对价格的敏感度函数形状是什么？',
+    how_to_check: '用 pm/am 分段数据拟合斜率',
+  });
+  assert.equal(r.action, 'inserted');
+  const row = db.prepare('SELECT kind, status, origin, content FROM cognition WHERE id = ?').get(r.id);
+  assert.equal(row.kind, 'framework');
+  assert.equal(row.status, 'candidate', '重构产出不能直接 active');
+  assert.equal(row.origin, 'analogy');
+  assert.ok(row.content.includes('需求弹性'));
+  assert.ok(row.content.includes('新问题'));
+  db.close();
+});
