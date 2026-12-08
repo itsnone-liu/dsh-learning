@@ -29,6 +29,7 @@
 
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
 import { withProvider, complete } from './llm.mjs';
+import { makeTools } from './research.mjs';
 
 // 材料规模上限——不是"筛选阈值",是"给模型看多少"的预算。
 // 真正的筛选由模型做。
@@ -115,7 +116,13 @@ export function gatherFacts(db, { experiences = null, troubles = null } = {}) {
       "SELECT episode_id, objective, result, signal FROM episode " +
       "WHERE outcome = 'failed' AND signal = 'turn_end:error' " +
       "ORDER BY started_at DESC LIMIT ?",
-    ).all(MAX_TROUBLES);
+    ).all(MAX_TROUBLES).map((r) => ({
+      episode: r.episode_id,
+      // 这些字段名与 CI 侧 problems 表同构，让两个系统的提示词材料可对照。
+      question: String(r.objective ?? '').slice(0, 220),
+      contradiction: String(r.result ?? '').slice(0, 260),
+      signal: r.signal ?? '',
+    }));
   } catch {
     troubleRows = [];
   }
@@ -350,4 +357,155 @@ export async function askWithProvider(cfg, prompt) {
   const { cfg: useCfg, provider, degraded, reason } = withProvider(cfg, 'reconstruct');
   const res = await complete(prompt, useCfg);
   return { text: res.text, provider, degraded, reason, usage: res.usage, model: res.model };
+}
+
+
+/**
+ * 认知重构的**研究循环**（2026-12-08）。
+ *
+ * ## 为什么不是一次提示词调用
+ *
+ * 审阅意见（成立）：原来"提供材料 → 模型一次性判断 → 返回 JSON → 存 candidate"，
+ * 只能验证模型能不能提出一个有意思的新视角，**距离真正的重构还有明显差距**。
+ *
+ * 真实案例（Alpha 提出的模拟重构）：
+ *   借用需求弹性与冲激响应概念，研究承接强度对价格的敏感度函数形状。
+ * 这个方向确实有意思，但接下来还应该允许它继续研究：
+ *   - 需求弹性的**理论前提**是什么？股票市场与商品市场的关系结构异同？
+ *   - 控制论中的冲激响应是否更适合解释资金行为？
+ *   - 这些概念能不能共同形成一种新的市场认知？
+ *
+ * ⇒ 重构必须能**自主查询、联想、否定、修订**，而不是一次成型。
+ *
+ * ## 复用 Researcher 的形状
+ *
+ * 与 `researchSeed` 同构：若干轮"计划 → 工具调用 → 计划"，
+ * 最后一轮强制结论。差别只在：
+ *   - 工具是**读**的（ep.search / cog.search / ep.get / sess.digest …）
+ *   - 结论是**重构提案**而不是认知条目
+ *   - 模型用 **reconstruct provider**（默认 llmapi/gemini-4-neon）
+ */
+
+const RECON_SYSTEM = `你是一个在长期工作中积累了大量认知的 Agent，正在考虑是否要做一次"认知重构"。
+
+重构 = 跳出现在对这类问题的理解框架，换一个角度重新理解，
+可能借用其他领域的结构（数学、物理、经济学、控制论、信号处理、生物学……）。
+
+你的工具都是**只读**的：可以查过去的经历、已存的认知、反复出现的模式。
+用它们来：
+  - 找到你还没看到的**具体经历**（不要凭空设想）
+  - 找到与你的新想法**冲突**的已有认知（主动找反例）
+  - 确认你借来的结构在**什么前提下**成立、在**哪里失效**
+
+不要只做一次判断就收工。如果你的新视角还很薄，去查、去问、去否定它。`;
+
+/**
+ * 跑一次重构研究循环。
+ *
+ * @param {object} db
+ * @param {object} cfg 完整配置（含 cfg.llm）
+ * @param {object} facts gatherFacts() 的结果
+ * @param {object} opts
+ * @param {number} [opts.rounds=3] 计划轮数（之后还有 1 轮强制结论）
+ * @param {number} [opts.callsPerSeed=6] 模型调用预算
+ * @param {boolean} [opts.dryRun=false]
+ * @returns {Promise<object>} 统计 + 提案
+ */
+export async function researchReconstruction(db, cfg, facts, opts = {}) {
+  // completeFn 可注入——与 researchSeed 同样的形状，便于测试与换 provider。
+  const completeFn = opts.completeFn ?? complete;
+  const rounds = opts.rounds ?? cfg.reconstructRounds ?? 3;
+  const callsPerSeed = opts.callsPerSeed ?? cfg.reconstructCalls ?? 6;
+  const evidenceChars = opts.evidenceChars ?? cfg.researchEvidenceChars ?? 6000;
+  const tools = makeTools(db, { maxChars: evidenceChars });
+
+  const llmCfg = cfg.llm ?? cfg;
+  const { cfg: useCfg, provider, degraded, reason } = withProvider(llmCfg, 'reconstruct');
+  const stats = {
+    provider, degraded, reason: reason || null,
+    calls: 0, toolCalls: 0, round: 0,
+    proposal: null, problems: [], error: null,
+  };
+
+  const transcript = [];
+  const material = buildPrompt(facts);
+
+  for (let round = 0; round <= Math.max(1, rounds); round += 1) {
+    const forced = round === Math.max(1, rounds);
+    stats.round = round;
+    const prompt = [
+      material,
+      '',
+      transcript.length ? `EVIDENCE SO FAR:\n${transcript.join('\n\n')}` : '',
+      '',
+      forced
+        ? 'You are out of research rounds. CONCLUDE NOW from the evidence you already have.'
+        : `Round ${round + 1} of ${rounds}. Ask up to 3 read-only tool calls, or conclude.`,
+      forced
+        ? 'Reply with ONE JSON object using the output format above. '
+          + '"should_reconstruct": false is a valid, honest answer.'
+        : 'Reply with ONE JSON object, nothing else. To query, use '
+          + '{"calls":[{"tool":"ep.search","args":{...}}]}. To conclude, use '
+          + '{"conclude":{...}}.',
+    ].filter(Boolean).join('\n');
+
+    if (stats.calls >= callsPerSeed) break;
+    stats.calls += 1;
+
+    let raw;
+    try {
+      // complete() 返回 {text, usage, model, ...}——不是裸字符串
+      const res = await completeFn(prompt, useCfg, { system: RECON_SYSTEM, temperature: 0.6 });
+      raw = res.text;
+    } catch (error) {
+      stats.error = error instanceof Error ? error.message : String(error);
+      break;
+    }
+
+    const parsed = parseJsonObject(raw);
+    if (opts.debug) {
+      console.log('--- round', round, 'raw ---');
+      console.log(String(raw).slice(0, 400));
+    }
+    if (!parsed) {
+      transcript.push('[round ' + round + '] 输出无法解析');
+      continue;
+    }
+    // 两种输出形状都接受：
+    //   {"conclude": {...}}      —— Researcher 风格的包装
+    //   {"should_reconstruct": ...} —— 模型直接给提案（实测 neon 倾向这种）
+    const proposal = parsed.conclude ?? (
+      parsed.should_reconstruct !== undefined ? parsed : null);
+    if (proposal) {
+      stats.proposal = proposal;
+      stats.problems = validateProposal(proposal);
+      return stats;
+    }
+    for (const call of parsed.calls ?? []) {
+      const fn = tools[call?.tool];
+      if (!fn) continue;
+      const result = fn(call.args ?? {});
+      stats.toolCalls += 1;
+      transcript.push(
+        '[round ' + round + '] ' + call.tool + ' -> ' + result.hits + ' hits\n'
+        + String(result.text).slice(0, 2500),
+      );
+    }
+  }
+
+  // 没能在预算内给出结论——记下来，不假装成功
+  stats.problems = ['research_budget_exhausted'];
+  return stats;
+}
+
+function parseJsonObject(text) {
+  const start = String(text ?? '').indexOf('{');
+  const end = String(text ?? '').lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const data = JSON.parse(String(text).slice(start, end + 1));
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
 }

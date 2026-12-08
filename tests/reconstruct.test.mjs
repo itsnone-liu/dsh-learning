@@ -15,6 +15,7 @@ import test from 'node:test';
 import { openStore } from '../store/db.mjs';
 import {
   RECONSTRUCTION_PROMPT,
+  researchReconstruction,
   buildPrompt,
   frameworkBoundary,
   frameworkClaim,
@@ -115,5 +116,66 @@ test('framework 落库只能是 candidate', () => {
   assert.equal(row.origin, 'analogy');
   assert.ok(row.content.includes('需求弹性'));
   assert.ok(row.content.includes('新问题'));
+  db.close();
+});
+
+
+test('研究循环：模型可以先查工具再下结论', async () => {
+  // 2026-12-08 按审阅意见：重构不能是"一次提示词调用"——
+  // 模型必须能自主查询、联想、否定、修订。
+  const db = openStore(':memory:', { readonly: false });
+  let turn = 0;
+  const mockComplete = async () => {
+    turn += 1;
+    if (turn === 1) {
+      return { text: JSON.stringify({ calls: [{ tool: 'stats', args: {} }] }), usage: null };
+    }
+    return {
+      text: JSON.stringify({ conclude: {
+        should_reconstruct: true, direction: 'd', reason: 'r', borrowed_from: 'b',
+        new_question: 'q', how_to_check: 'h', trouble: 't',
+      } }),
+      usage: null,
+    };
+  };
+  const stats = await researchReconstruction(
+    db, { llm: { providers: {}, providerByTier: {}, models: {} } },
+    { compare: [], clusters: [], cognition_count: 0, cognitions: [], experiences: [], troubles: [] },
+    { rounds: 2, callsPerSeed: 4, completeFn: mockComplete },
+  );
+  assert.equal(stats.toolCalls, 1, '第 1 轮的工具调用要真的执行');
+  assert.equal(stats.calls, 2, '第 2 轮拿证据后下结论');
+  assert.equal(stats.proposal.should_reconstruct, true);
+  assert.deepEqual(stats.problems, []);
+  db.close();
+});
+
+test('研究循环：两种输出形状都认', async () => {
+  const db = openStore(':memory:', { readonly: false });
+  // neon 实测倾向直接给 {"should_reconstruct": ...}，不带 conclude 包装。
+  const mockComplete = async () => ({
+    text: JSON.stringify({ should_reconstruct: false, reason: '现在不必抽象' }),
+    usage: null,
+  });
+  const stats = await researchReconstruction(
+    db, { llm: { providers: {}, providerByTier: {}, models: {} } },
+    { compare: [], clusters: [], cognition_count: 0, cognitions: [], experiences: [], troubles: [] },
+    { rounds: 1, callsPerSeed: 2, completeFn: mockComplete },
+  );
+  assert.equal(stats.proposal.should_reconstruct, false);
+  assert.deepEqual(stats.problems, [], '不重构也要给出理由——给了就不算问题');
+  db.close();
+});
+
+test('研究循环：预算耗尽要如实标记，不假装成功', async () => {
+  const db = openStore(':memory:', { readonly: false });
+  const mockComplete = async () => ({ text: 'not json', usage: null });
+  const stats = await researchReconstruction(
+    db, { llm: { providers: {}, providerByTier: {}, models: {} } },
+    { compare: [], clusters: [], cognition_count: 0, cognitions: [], experiences: [], troubles: [] },
+    { rounds: 1, callsPerSeed: 2, completeFn: mockComplete },
+  );
+  assert.deepEqual(stats.problems, ['research_budget_exhausted']);
+  assert.equal(stats.proposal, null, '没有提案就不能说有提案');
   db.close();
 });
