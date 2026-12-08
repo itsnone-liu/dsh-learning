@@ -421,7 +421,17 @@ export function applyConclusion(db, seed, conclusion) {
     // 其他 kind 默认 induction。显式标注的 origin 优先——它让召回时能区分
     // "从我们经验里长出来的"和"从别处借来的结构"。
     origin: ORIGINS.has(conclusion.origin) ? conclusion.origin
-      : (kind === 'framework' ? 'analogy' : DEFAULT_ORIGIN),
+      // 2026-12-08 按审阅意见**解耦 origin 与 kind**。
+      //
+      // 审阅的批评（成立）："类比和归纳是认知形成的方式，方法论和框架是
+      // 认知形成的结果。两者应该保持独立。"
+      //
+      // 原来这里把 `framework` 硬绑定到 `analogy`——等于说"框架只能来自类比"，
+      // 但一个框架完全可以从归纳中长出来（反复观察后发现"这是一个类"）。
+      // 反而 methodology 也可能来自类比。
+      //
+      // 现在：origin 由**模型自己声明**（提示词里让它选），默认才是 induction。
+      : (String(conclusion.origin || '') || DEFAULT_ORIGIN),
   };
   // framework 的硬判据：必须推出一个当前体系推不出的、可检验的新问题。
   if (conclusion.new_question) candidate.new_question = String(conclusion.new_question).slice(0, 400);

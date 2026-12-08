@@ -1,13 +1,16 @@
 /**
- * 张力检测的测试（2026-12-08，统一判据）。
+ * 张力检测的测试（2026-12-08，语义反转后）。
  *
- * 旧版测的是措辞层启发式（`heuristicConflict`）。2026-12-08 换成与 CI 侧
- * **同一套判据**：角色（肯定面/否定面）+ 词面重叠度区间 + 同题。
+ * ## 语义变更
  *
- * 关键约束（来自 CI 侧 20 条人工标注评测集的统计结论）：
- * - **越像越不是张力**：真张力重叠度 0.20~0.28，"语义重复/版本迭代"普遍 >= 0.30
- * - 角色相反只是**必要条件**，不充分——还要同题
- * - 路径前缀会让两条不相干的认知看起来很像 → 相似度前要做路径归一化
+ * 旧版：程序用"极性相反"（有 counterexamples → 否定面）判定**矛盾**。
+ *
+ * 审阅批评（成立）："一条认识具备反例和适用边界，恰恰可能说明它是一条更加
+ * 成熟的认识，而不意味着它与其他认识构成矛盾。同样，一个 hypothesis 也可能是
+ * 肯定性的假设。"
+ *
+ * 现在：程序只挑出**同题、值得放在一起比较**的认知对；
+ * **是否真的矛盾，由模型判断**（见 learner/reconstruct.mjs）。
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -20,7 +23,6 @@ import {
   normalizeForSimilarity,
   roleOf,
   searchTopicOf,
-  similarity,
   themeOf,
   tensionPairs,
   unifiedTensionCandidates,
@@ -42,9 +44,11 @@ function add(db, id, content, { counterexamples = null, scope = 'user' } = {}) {
   return id;
 }
 
-test('角色由 counterexamples 决定（不是 kind，也不是措辞）', () => {
-  assert.equal(roleOf({ counterexamples: null }), 'pos');
-  assert.equal(roleOf({ counterexamples: 'counterexample: searched for X' }), 'neg');
+test('边界信息标记（不再表示矛盾）', () => {
+  const plain = { content: '承接集中在特定价位', counterexamples: null };
+  const bounded = { content: '承接集中在特定价位', counterexamples: 'counterexample: searched for the opposite outcome' };
+  assert.equal(roleOf(plain), 'plain');
+  assert.equal(roleOf(bounded), 'has_boundary_info');
 });
 
 test('路径归一化：路径字面量被换掉，留结构签名', () => {
@@ -67,15 +71,16 @@ test('检索主题可抽出', () => {
   assert.ok(topic.length > 0, '应抽出检索主题');
 });
 
-test('同角色 → 不是张力', () => {
+test('同题的认知对进候选（矛盾与否交给模型）', () => {
   const rows = [
     { id: 'n1', content: '承接集中在特定价位', counterexamples: null },
     { id: 'n2', content: '承接集中在特定价位附近', counterexamples: null },
   ];
-  assert.equal(tensionPairs(rows).length, 0, '同角色不该判为张力');
+  assert.ok(tensionPairs(rows, { min_overlap: 0.0, max_overlap: 1.0, same_topic_min: 0.0 }).length >= 1,
+    '同题的认知对应该进候选，交给模型判断');
 });
 
-test('同题 + 角色相反 → 张力', () => {
+test('同题候选能通过统一入口拿到', () => {
   const db = store();
   add(db, 'n1', '承接集中在特定价位：存在价格敏感区间');
   add(db, 'n2', '承接不是均匀分布：存在价格敏感区间',
@@ -83,6 +88,6 @@ test('同题 + 角色相反 → 张力', () => {
   const cands = unifiedTensionCandidates(db,
     '承接不是均匀分布：存在价格敏感区间',
     { scope: 'user', new_counterexamples: 'counterexample: searched for the opposite outcome' });
-  assert.ok(cands.length >= 1, `同题且角色相反应检出张力，实际 ${JSON.stringify(cands)}`);
+  assert.ok(cands.length >= 1, `同题候选应被检出，实际 ${JSON.stringify(cands)}`);
   db.close();
 });

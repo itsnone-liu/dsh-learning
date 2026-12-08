@@ -72,11 +72,26 @@ export const TENSION_OVERLAP_MAX = 0.15;
  *
  * 这与 CI 侧 boundary=否定面的语义对齐，且不硬编码规则。
  */
+/**
+ * 2026-12-08 按审阅意见**废弃"极性"判据**。
+ *
+ * 审阅的批评（成立）："一条认识具备反例和适用边界，恰恰可能说明它是一条
+ * 更加成熟的认识，而不意味着它与其他认识构成矛盾。同样，一个 hypothesis
+ * 也可能是肯定性的假设。"
+ *
+ * 原来的 roleOf（有 counterexamples → 否定面）逻辑上不成立。
+ *
+ * 现在程序只做一件事：挑出**同题、值得放在一起比较**的认知对；
+ * **是否真的矛盾由模型判断**（见 learner/reconstruct.mjs 的提示词）。
+ *
+ * 保留 roleOf 只为兼容旧调用点，**语义已改**：它不再表示"矛盾"，
+ * 只表示"这条认知带边界/反例信息"（供模型参考）。
+ */
 export function roleOf(cognition) {
   const ce = cognition?.counterexamples;
   const has = typeof ce === 'string' ? ce.trim().length > 0
     : Array.isArray(ce) && ce.length > 0;
-  return has ? 'neg' : 'pos';
+  return has ? 'has_boundary_info' : 'plain';
 }
 
 /**
@@ -166,9 +181,8 @@ export function tensionPairs(rows, { min_overlap = TENSION_OVERLAP_MIN,
     for (let j = i + 1; j < rows.length; j += 1) {
       const a = rows[i];
       const b = rows[j];
-      const ra = roleOf(a);
-      const rb = roleOf(b);
-      if (ra === rb) continue;              // 同一面 → 不是张力
+      // 2026-12-08：不再按"极性相反"过滤——程序只挑同题候选，
+      // 是否真矛盾由模型判断（见 learner/reconstruct.mjs）。
       // 同题判定：**counterexamples 的检索主题**——它记录了这条认知去搜了
       // 什么相反结果，两条认知若搜的是同一件事，就是同题。
       // 这比词面相似度可靠（实测词面会被路径前缀主导）。
@@ -188,7 +202,7 @@ export function tensionPairs(rows, { min_overlap = TENSION_OVERLAP_MIN,
       out.push({
         src: a.id, dst: b.id,
         src_content: a.content, dst_content: b.content,
-        src_role: ra, dst_role: rb,
+        src_boundary_info: roleOf(a), dst_boundary_info: roleOf(b),
         overlap: Math.round(ov * 1000) / 1000,
       });
     }
@@ -213,7 +227,7 @@ export function recordHeuristicTension(db, { src_id, dst_id, conflict = 0.5, bas
     src_id, dst_id,
     src_content: '', dst_content: '',
     overlap: Number(conflict.toFixed(3)),
-    src_role: 'pos', dst_role: 'neg',
+    src_boundary_info: 'plain', dst_boundary_info: 'has_boundary_info',
   }], {});
 }
 
@@ -262,13 +276,11 @@ export function unifiedTensionCandidates(db, content, {
         AND (project IS NULL OR project = ?)`,
   ).all(scope ?? '', machine_id ?? '', project ?? '');
 
-  const ra = roleOf({ counterexamples: new_counterexamples });
   const ta = searchTopicOf({ counterexamples: new_counterexamples });
   const cands = [];
   for (const other of rows) {
     if (exclude_id && other.id === exclude_id) continue;
-    const rb = roleOf(other);
-    if (ra === rb) continue;                   // 角色必须相反
+    // 2026-12-08：不再按"极性相反"过滤——同题就进候选，矛盾与否交给模型。
     // 重叠度按**题面短语**算（与 CI 侧同一套定义）——
     // 全文 bigram 会把"同主题但不同表述"稀释到 0.03 附近，判不出来。
     const ov = similarity(themeOf(content), themeOf(other.content));
@@ -279,7 +291,8 @@ export function unifiedTensionCandidates(db, content, {
       if (ts < same_topic_min) continue;        // 不同题，不是张力
     }
     cands.push({ id: other.id, claim: other.content, kind: other.kind,
-                 overlap: Number(ov.toFixed(3)), role: rb });
+                 overlap: Number(ov.toFixed(3)),
+                 boundary_info: roleOf(other) });
   }
   cands.sort((x, y) => y.overlap - x.overlap);
   return cands.slice(0, limit);
@@ -298,7 +311,7 @@ export function recordTensionPairs(db, pairs, { machine_id = null } = {}) {
       src_id: p.src, dst_id: p.dst, relation: 'tensions',
       weight: p.overlap,
       basis: '同题 + 角色相反（否定面 vs 肯定面）',
-      note: `${p.src_role} vs ${p.dst_role}，重叠 ${p.overlap}`,
+      note: `题面相近，重叠 ${p.overlap}——是否矛盾由模型判断`,
     });
     ids.push(id);
   }
