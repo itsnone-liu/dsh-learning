@@ -202,11 +202,14 @@ try {
 
   const stats = await runReflection(db, config, { dryRun, opportunity });
 
-  // 只在**真的跑了**（不是跳过、不是失败）时推进间隔。
+  // 只在**真的跑了**（不是跳过、不是失败、不是 dry-run）时推进间隔。
   //
   // ⚠️ provider 故障 / 预算耗尽 / 解析失败 ⇒ **不推进间隔**：
   // 下次还会再试。而"不需要改变"⇒ **推进间隔**（它是一次完整的反思）。
-  const completed = stats.outcome && !['error', 'parse_error', 'provider_blocked', 'skipped'].includes(stats.outcome);
+  //
+  // ⚠️ dry-run 也**不推进** —— 它什么都没做（不调模型、不写库）。
+  const completed = stats.outcome
+    && !['error', 'parse_error', 'provider_blocked', 'skipped', 'dry_run'].includes(stats.outcome);
   if (completed && !dryRun) {
     setMeta(db, LAST_AT_KEY, Date.now());
     // 用掉的那个机会标记为已处理（避免下次重复提交给模型）。
@@ -228,6 +231,9 @@ try {
       ? { id: opportunity.id, type: opportunity.type, summary: opportunity.summary }
       : null,
     outcome: stats.outcome,
+    // dry-run 时报告**材料规模**，让人知道"将要拿什么去问模型"。
+    material: stats.material ?? null,
+    material_chars: stats.materialChars ?? null,
     action: stats.action,
     cognition_id: stats.cognition_id,
     note_id: stats.note_id,

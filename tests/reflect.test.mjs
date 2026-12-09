@@ -256,6 +256,25 @@ test('runReflection：没有材料 ⇒ skipped（不是"sufficient"）', async (
   db.close();
 });
 
+test('dry-run：只组装材料，不调模型、不写库', async () => {
+  const db = fixture();
+  let called = false;
+  const stats = await runReflection(db, { llm: { models: {} } }, {
+    dryRun: true,
+    completeFn: async () => { called = true; return { text: '{}' }; },
+  });
+  assert.equal(called, false, 'dry-run 不该调模型');
+  assert.equal(stats.outcome, 'dry_run');
+  assert.equal(stats.calls, 0);
+  assert.equal(stats.materialChars > 0, true, '应该报告材料规模');
+  assert.ok(stats.material, '应该报告各类材料的条数');
+  // 什么都没写
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM stage_event WHERE stage='reflect'").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM research_trail WHERE seed_kind='reflect'").get().n, 0);
+  assert.equal(getMeta(db, 'reflect_last_at', null), null, 'dry-run 不该推进间隔');
+  db.close();
+});
+
 test('runReflection：留痕（可追溯"问了什么、得出什么"）', async () => {
   const db = fixture();
   await runReflection(db, { llm: { models: {} } }, {

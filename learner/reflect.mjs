@@ -406,6 +406,29 @@ export async function runReflection(db, cfg, opts = {}) {
   }
 
   const prompt = buildReflectionPrompt(facts);
+
+  // ⚠️ **dry-run 只组装材料**：不调模型、不写任何东西。
+  //
+  // 实测（2026-12-10）：第一版把 dryRun 只用在了 persistReflection 上，
+  // 于是 `--dry-run` **照样调了模型、照样写了 stage_event 和 research_trail** ——
+  // 而 CLI 的帮助写的是"只组装材料，不调模型"。
+  //
+  // 这不只是浪费钱：dry-run 的用途是**在真实材料上看看会发生什么**，
+  // 如果它自己就写库，那"看看"这个动作本身会污染库。
+  if (dryRun) {
+    stats.outcome = 'dry_run';
+    stats.materialChars = prompt.length;
+    stats.material = {
+      experiences: facts.experiences?.length ?? 0,
+      cognitions: facts.cognitions?.length ?? 0,
+      troubles: facts.troubles?.length ?? 0,
+      leads: facts.leads?.length ?? 0,
+      compare: facts.compare?.length ?? 0,
+      opportunity: facts.opportunity?.id ?? null,
+    };
+    return stats;
+  }
+
   let raw;
   try {
     stats.calls = 1;
