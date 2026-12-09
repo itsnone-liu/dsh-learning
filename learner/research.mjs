@@ -17,7 +17,7 @@ import { applyCandidate } from './curate.mjs';
 import { renderEpisodeCompact } from './sessionize.mjs';
 import {
   searchEpisodes, searchCognition, recordTrail, getCognitionById,
-  recordStage, ensureEpisodeIndex, listNotes, updateNoteStatus,
+  recordStage, ensureEpisodeIndex, listNotes, updateNoteStatus, listRetryableNotes,
 } from '../store/db.mjs';
 
 const clip = (s, n) => {
@@ -217,6 +217,28 @@ export function selectSeeds(db, {
       // 线索没有 episode；它自带 question + content 作为种子正文。
       if (push({ kind: 'note', ref: note.id, note, weight: 1 }, n + noteSeeds)) taken += 1;
     }
+
+    // 4b. **暂缓但值得再试**的线索（用户评审 P1 第 3 条）。
+    //
+    // "让暂缓线索参与后续相关材料的检索，而不是按时间强制复活。
+    //  出现新证据、相关问题或新的反思机会时，由模型判断是否值得继续。"
+    //
+    // ⇒ 这里**不按时间复活**，只按两种理由：
+    //   - 暂缓原因是"没查成"（provider 故障 / 预算耗尽）⇒ 该再试
+    //   - 暂缓之后**出现了新的相关经历** ⇒ 有新材料，可能查得清了
+    //
+    // 真正的"由模型判断是否值得继续"发生在研究循环里：
+    // 它拿到线索后可以查 ep.search，若没有新材料就 NOTHING。
+    const retryRows = listRetryableNotes(db, { limit: noteSeeds });
+    for (const note of retryRows) {
+      if (taken >= noteSeeds) break;
+      if (studied.has(note.id)) continue;
+      // 已经试过一次且没有新材料 ⇒ 不重复试（否则每晚空转）。
+      if (!note.retry_reason.startsWith('deferred_reason:') && note.new_material === 0) continue;
+      if (push({
+        kind: 'note', ref: note.id, note, weight: 1, retry: true,
+      }, n + noteSeeds)) taken += 1;
+    }
   }
   return seeds;
 }
@@ -333,6 +355,15 @@ function renderSeed(seed) {
       `QUESTION: ${seed.note.question}`,
       `THOUGHT (an unverified lead, NOT evidence): ${seed.note.content}`,
       rel.length ? `MAY RELATE TO: ${rel.join(', ')}` : '',
+      // 重试的线索要说明"上次为什么没查成"——模型才知道该不该再查一遍。
+      seed.note.defer_reason
+        ? `PREVIOUS ATTEMPT DEFERRED (${seed.note.defer_reason}): `
+          + (seed.note.defer_reason === 'no_conclusion'
+            ? 'a previous attempt found no answer. Look for NEW material first; '
+              + 'if there is none, conclude NOTHING again.'
+            : 'a previous attempt FAILED to run (not "no answer"). If the same '
+              + 'failure repeats, say so rather than concluding NOTHING.')
+        : '',
       '',
       'This lead was noticed during normal work. Nobody verified it. Treat it as a',
       'pointer to where to look — search for the real episodes behind it before',
@@ -534,6 +565,33 @@ export function applyConclusion(db, seed, conclusion) {
 }
 
 /**
+ * 把一次研究的结局翻译成**暂缓原因**。
+ *
+ * 用户 2026-12-10 评审 P1 第 3 条：provider 故障、预算耗尽、
+ * 和"真正研究后没有结论"，这三种情况应该有所区别。
+ *
+ * | 研究结局 | 暂缓原因 | 该不该再试 |
+ * |---|---|---|
+ * | `budget_exhausted` | `budget_exhausted` | 该（换个预算） |
+ * | `provider_blocked` / `error` | `provider_failed` | 该（下次还会遇到） |
+ * | `parse_error` / `no_conclusion_when_forced` | `provider_failed` | 该（输出没读懂） |
+ * | `NOTHING` | `no_conclusion` | 也许（材料到了才能查清） |
+ *
+ * ⚠️ 默认落在 `no_conclusion` 是**保守**的：宁可少重试，也不把
+ * "没查成"的东西当成"没价值"反复翻出来。
+ */
+export function deferReasonOf(res) {
+  const conclusion = String(res?.conclusion ?? '');
+  if (conclusion === 'budget_exhausted') return 'budget_exhausted';
+  if (conclusion === 'provider_blocked' || conclusion === 'error') return 'provider_failed';
+  if (conclusion === 'parse_error' || conclusion === 'no_conclusion_when_forced') {
+    return 'provider_failed';
+  }
+  if (res?.error) return 'provider_failed';
+  return 'no_conclusion';
+}
+
+/**
  * One studying session: pick seeds, research them, report.
  * Nightly calls this with a small seed count; `cli/research.mjs` can run it on demand.
  */
@@ -567,14 +625,22 @@ export async function runResearch(db, config, {
     //   - 研究出了认知（cognition_id 有值）⇒ 线索被吸收 ⇒ merged
     //   - 研究了但没结论 ⇒ 暂缓（deferred），不是丢弃：材料可能以后才到
     //
-    // ⚠️ 若不推进状态，同一条线索会被每晚重复研究（选种冷却只挡 14 天），
-    // 而且 pending 的线索会一直堆在材料里越积越多。
+    // ⚠️ **暂缓的原因必须区分**（用户评审 P1 第 3 条）：
+    //   "研究失败"（provider 故障 / 预算耗尽 / 解析错误）与
+    //   "研究成功但没找到答案"是两件完全不同的事。
+    //   混在一起 ⇒ provider 故障导致的暂缓看起来像"这条线索没价值"，
+    //   于是永远不会被重试 —— 但它本来只是**没查成**。
     if (seed.kind === 'note') {
       try {
+        // 重试的线索：先从 deferred 回到 pending，让它重新成为"活材料"。
+        // （deferred → pending 是允许的迁移；merged/promoted 是终态。）
+        if (seed.retry) {
+          updateNoteStatus(db, seed.ref, 'pending');
+        }
         if (res.cognition_id) {
           updateNoteStatus(db, seed.ref, 'merged', { merged_into: res.cognition_id });
         } else {
-          updateNoteStatus(db, seed.ref, 'deferred');
+          updateNoteStatus(db, seed.ref, 'deferred', { defer_reason: deferReasonOf(res) });
         }
       } catch { /* 状态推进失败不影响研究结果 */ }
     }

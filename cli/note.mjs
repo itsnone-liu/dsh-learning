@@ -28,7 +28,7 @@
  */
 import { config } from '../config.mjs';
 import {
-  openStore, insertNote, listNotes, getNote, updateNoteStatus, noteCounts,
+  openStore, insertNote, listNotes, getNote, updateNoteStatus, noteCounts, listRetryableNotes,
 } from '../store/db.mjs';
 import { machineId } from '../collector/collect.mjs';
 
@@ -64,7 +64,7 @@ function fail(message, code = 2) {
 }
 
 if (!cmd) {
-  fail('用法: note.mjs add | list | get <id> | status <id> <status>');
+  fail('用法: note.mjs add | list | retryable | get <id> | status <id> <status>');
 }
 
 const db = openStore(config.dbPath);
@@ -117,9 +117,32 @@ try {
         content: r.content,
         related_refs: r.related_refs,
         status: r.status,
+        defer_reason: r.defer_reason ?? null,
         project: r.project,
         created_at: r.created_at,
         count: r.count ?? 1,
+      })),
+    }, null, 2));
+  } else if (cmd === 'retryable') {
+    // 值得再试的暂缓线索（用户评审 P1 第 3 条）。
+    //
+    // **不按时间复活** —— 只按两种理由：
+    //   - 暂缓原因是"没查成"（provider 故障 / 预算耗尽）
+    //   - 暂缓之后出现了新的相关经历
+    const limit = Math.max(1, Math.min(50, Number(arg('limit', 10))));
+    const rows = listRetryableNotes(db, { limit });
+    console.log(JSON.stringify({
+      ok: true,
+      total: rows.length,
+      items: rows.map((r) => ({
+        id: r.id,
+        question: r.question,
+        status: r.status,
+        defer_reason: r.defer_reason ?? null,
+        retry_reason: r.retry_reason,
+        new_material: r.new_material,
+        related_refs: r.related_refs,
+        deferred_at: r.deferred_at,
       })),
     }, null, 2));
   } else if (cmd === 'get') {

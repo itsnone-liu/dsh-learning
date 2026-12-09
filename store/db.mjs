@@ -115,7 +115,16 @@ CREATE TABLE IF NOT EXISTS cognition (
   --   origin=induction → 由我们自己的经历归纳而来，走严格闸门（只许引用经历）
   --   origin=analogy   → 跨领域类比/概念重构而来，生成期开放，验证期严格
   --   origin=external  → 明确标注"不是从我们经验里长出来的"
-  origin        TEXT NOT NULL DEFAULT 'induction'
+  origin        TEXT NOT NULL DEFAULT 'induction',
+  -- 2026-12-10（用户评审 P1 第 6 条）：**访问权限**（与"适用范围"分开）。
+  --
+  --   open       —— 默认，谁都能读（受作用域规则约束）
+  --   restricted —— 私有资料，默认拒读；要读必须显式授权
+  --
+  -- 为什么要这个列：原来"作用域不匹配"只是**提醒**，不是**隔离** ——
+  -- memory_get 按 id 直接读，别的机器/项目的认知照样返回完整正文。
+  -- 需要"不该被读的内容"有一个明确的位置，而不是靠模型自觉。
+  access_level  TEXT NOT NULL DEFAULT 'open'
 );
 CREATE INDEX IF NOT EXISTS cognition_status ON cognition(status, kind);
 CREATE INDEX IF NOT EXISTS cognition_scope ON cognition(scope, machine_id, project);
@@ -319,7 +328,13 @@ CREATE TABLE IF NOT EXISTS cognition_note (
   seeded_at     INTEGER,
   deferred_at   INTEGER,
   -- 同一条线索被反复提出的次数（幂等写入走"强化"而不是新建）。
-  count         INTEGER NOT NULL DEFAULT 1
+  count         INTEGER NOT NULL DEFAULT 1,
+  -- 暂缓的原因（2026-12-10 用户评审 P1 第 3 条）：
+  --   no_conclusion    —— 研究跑完了，但没找到答案（可能是真的没价值）
+  --   budget_exhausted —— 预算/轮数用完了，没查成
+  --   provider_failed  —— 模型服务故障，没查成
+  -- 后两种是"没查成"而不是"没价值"，必须能区分，否则永远不会被重试。
+  defer_reason  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_note_scope ON cognition_note(machine_id, project, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_note_status ON cognition_note(status, created_at DESC);
@@ -391,6 +406,13 @@ function migrate(db) {
   if (noteCols.length && !noteCols.includes('count')) {
     db.exec("ALTER TABLE cognition_note ADD COLUMN count INTEGER NOT NULL DEFAULT 1");
   }
+  if (noteCols.length && !noteCols.includes('defer_reason')) {
+    db.exec("ALTER TABLE cognition_note ADD COLUMN defer_reason TEXT");
+  }
+  // 2026-12-10：cognition 加 access_level 列（访问权限，与适用范围分开）。
+  if (!cogCols.includes('access_level')) {
+    db.exec("ALTER TABLE cognition ADD COLUMN access_level TEXT NOT NULL DEFAULT 'open'");
+  }
 }
 
 export function getMeta(db, key, fallback = null) {
@@ -437,12 +459,12 @@ export function insertCognition(db, rec) {
   db.prepare(
     `INSERT INTO cognition(id, kind, scope, machine_id, project, content, evidence_refs,
        counterexamples, related, supersedes, status, revision, confidence, created_at, updated_at,
-       origin)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       origin, access_level)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(rec.id, rec.kind, rec.scope, rec.machine_id ?? null, rec.project ?? null, rec.content,
     rec.evidence_refs, rec.counterexamples ?? null, rec.related ?? null, rec.supersedes ?? null,
     rec.status ?? 'candidate', 1, rec.confidence ?? 0, now, now,
-    rec.origin ?? 'induction');
+    rec.origin ?? 'induction', rec.access_level ?? 'open');
   indexCognition(db, rec);
   return rec.id;
 }
@@ -518,14 +540,22 @@ export function searchCognition(db, query, {
   const rows = db
     .prepare(
       `SELECT c.id, c.kind, c.scope, c.machine_id, c.project, c.content, c.status,
-              c.confidence, c.last_recalled_at, c.recall_count, bm25(cognition_fts) AS score
+              c.confidence, c.last_recalled_at, c.recall_count, c.access_level,
+              bm25(cognition_fts) AS score
          FROM cognition_fts
          JOIN cognition c ON c.rowid = cognition_fts.rowid
         WHERE cognition_fts MATCH ? AND c.status IN (${statusSql})${kindSql}
         ORDER BY score LIMIT ?`,
     )
     .all(expr, ...st, ...(kinds && kinds.length ? kinds : []), limit * 4);
-  const visible = rows.filter((r) => scopeVisible(r, { machine_id, project }));
+  // 2026-12-10（用户评审 P1 第 6 条）：搜索也过**访问权限**。
+  //
+  // ⚠️ 但这里**不套 scopeVisible** —— 那会砍掉跨项目的可迁移认识
+  // （一条 methodology 正是要能跨项目用）。scopeVisible 是"适用范围"，
+  // 搜索结果里带着 scope/machine_id/project，模型能看到"这条来自别的项目"。
+  //
+  // 真正的隔离在 decideAccess：别的机器的 env_fact 根本不该被搜出来。
+  const visible = rows.filter((r) => decideAccess(r, { machine_id, project }).allowed);
   return visible.slice(0, limit);
 }
 
@@ -542,6 +572,7 @@ export function getCognition(db, id) {
       // counterexamples（重构产出的 boundary 会拼进 content，见 learner/）。
       `SELECT id, kind, scope, machine_id, project, content, counterexamples,
               evidence_refs, related, supersedes, status, revision, confidence, origin,
+              access_level,
               created_at, updated_at, last_recalled_at, recall_count, retired_reason,
               shadow_selected_count, injected_count, used_count, effective_count,
               last_injected_at, last_used_at
@@ -559,23 +590,44 @@ export function getCognition(db, id) {
  *
  * 只返回**真实存在**的对端节点摘要：关系表里可能有指向已删除/已归档节点的
  * 悬空边，直接返回裸 id 对模型没有价值。
+ *
+ * 2026-12-10（用户评审 P1 第 6 条）：**邻居也要过访问权限** ——
+ * 否则"get 一条可读的 + relations"就能把不可读的邻居顺带拉出来。
+ * 不可读的邻居只保留 id 与关系，正文隐去。
  */
-export function cognitionNeighbors(db, id, { limit = 12 } = {}) {
+export function cognitionNeighbors(db, id, { limit = 12, accessCtx = null } = {}) {
   const rels = relationsOf(db, id);
   const out = [];
   for (const rel of rels.slice(0, limit)) {
     const otherId = rel.src_id === id ? rel.dst_id : rel.src_id;
     const other = db
-      .prepare('SELECT id, kind, status, substr(content, 1, 160) AS content FROM cognition WHERE id = ?')
+      .prepare('SELECT id, kind, status, scope, machine_id, project, access_level, substr(content, 1, 160) AS content FROM cognition WHERE id = ?')
       .get(otherId);
     if (!other) continue;   // 悬空边不返回
+    const access = accessCtx ? decideAccess(other, accessCtx) : { allowed: true, reason: 'no_access_ctx' };
+    if (!access.allowed) {
+      out.push({
+        relation: rel.relation,
+        direction: rel.src_id === id ? 'out' : 'in',
+        weight: rel.weight,
+        basis: rel.basis ?? '',
+        resolved_at: rel.resolved_at ?? null,
+        denied: true,
+        access_reason: access.reason,
+        node: { id: other.id, kind: other.kind, status: other.status, content: null },
+      });
+      continue;
+    }
     out.push({
       relation: rel.relation,
       direction: rel.src_id === id ? 'out' : 'in',
       weight: rel.weight,
       basis: rel.basis ?? '',
       resolved_at: rel.resolved_at ?? null,
-      node: other,
+      denied: false,
+      node: {
+        id: other.id, kind: other.kind, status: other.status, content: other.content,
+      },
     });
   }
   return out;
@@ -595,6 +647,108 @@ export function scopeVisible(row, { machine_id = null, project = null } = {}) {
     return row.machine_id === machine_id && (row.project === project || row.project === '*');
   }
   return false;
+}
+
+// ─────────────────── 访问权限（与"适用范围"是两件事）───────────────────
+//
+// 用户 2026-12-10 评审 P1 第 6 条指出的问题：
+// `memory_get` 按 id 直接读，别的机器/项目的认知**照样返回完整内容**，
+// 只附一条"作用域不匹配"的提醒。
+//
+// ⇒ 作用域限制当时只是**适用性提醒**，不是**访问隔离**。
+//
+// ## 两个概念必须分开
+//
+// | 概念 | 含义 | 谁来判 |
+// |---|---|---|
+// | **访问权限** | 这个 Agent 有没有权读这条内容的正文 | `decideAccess` |
+// | **适用范围** | 这条内容是否适用于当前环境 | `scopeVisible` |
+//
+// 一条认知可以"有权读"但"不适用"（跨项目的方法论：能读，但别直接照搬）。
+// 反过来，"不适用"绝不能推出"无权读" —— 那是把提醒当权限，
+// 结果就是 Agent 拿不到它需要的材料。
+//
+// ## 为什么跨项目要放开一部分
+//
+// 方案 §7 说"跨项目方法论研究可以允许读取其他项目的部分认知"。
+// 一条 `methodology`（可迁移的方法）在项目 A 里学出来，
+// 正是它能对项目 B 有用的原因 —— 按项目一刀切禁止，就把迁移性掐死了。
+//
+// ## 但环境事实绝不跨机
+//
+// `env_fact` 装的是路径、端口、服务名。跨机读它等于泄漏另一台主机的
+// 文件系统布局（docs/05 F3 的原始判断）。
+//
+// ## 私有资料
+//
+// `access_level='restricted'` 的行默认**拒读**。这不是完整的权限系统，
+// 但它给了"不该被读的内容"一个明确的位置 —— 而不是靠模型自觉。
+
+/**
+ * 可跨项目读取的 kind。
+ *
+ * 这些是关于**怎么做**的认识（教训/洞见/方法论/框架/做法/待验证假设），
+ * 不是关于**东西在哪**的事实。
+ */
+export const TRANSFERABLE_KINDS = new Set([
+  'lesson', 'insight', 'methodology', 'framework', 'procedure', 'hypothesis',
+]);
+
+/** 装的是本机/本项目具体事实的 kind —— 不跨机。 */
+export const LOCAL_KINDS = new Set(['env_fact']);
+
+/**
+ * 决定能不能读这条认知的正文。
+ *
+ * @param {object} row - cognition 行（需要 scope / kind / machine_id / project）
+ * @param {object} ctx - { machine_id, project, allowRestricted, restrictedIds }
+ * @returns {{allowed:boolean, reason:string}}
+ */
+export function decideAccess(row, ctx = {}) {
+  const {
+    machine_id = null, project = null,
+    allowRestricted = false, restrictedIds = null,
+  } = ctx;
+
+  if (!row) return { allowed: false, reason: 'no_such_row' };
+
+  // 私有资料：默认拒读，除非显式授权。
+  const level = String(row.access_level ?? 'open');
+  if (level !== 'open') {
+    const allowlisted = Array.isArray(restrictedIds) && restrictedIds.includes(row.id);
+    if (!allowRestricted && !allowlisted) {
+      return { allowed: false, reason: `restricted:${level}` };
+    }
+  }
+
+  // 用户级：全局可读（用户偏好就是要到处生效）。
+  if (row.scope === 'user') return { allowed: true, reason: 'user_scope' };
+
+  const sameMachine = !row.machine_id || row.machine_id === machine_id;
+
+  if (!sameMachine) {
+    // 别的机器：环境事实绝不读（路径/端口会泄漏那台主机的布局）。
+    if (LOCAL_KINDS.has(row.kind)) {
+      return { allowed: false, reason: 'foreign_machine_env_fact' };
+    }
+    // 可迁移的认识可以读 —— 但"适用性"另说（scopeVisible 会给出 false）。
+    if (TRANSFERABLE_KINDS.has(row.kind)) {
+      return { allowed: true, reason: 'cross_machine_transferable' };
+    }
+    return { allowed: false, reason: 'foreign_machine' };
+  }
+
+  // 同机：machine 级全局可读。
+  if (row.scope === 'machine') return { allowed: true, reason: 'machine_scope' };
+
+  // 同机 project 级：同项目可读；跨项目只有可迁移的 kind 可读。
+  if (row.project === null || row.project === '*' || row.project === project) {
+    return { allowed: true, reason: 'same_project' };
+  }
+  if (TRANSFERABLE_KINDS.has(row.kind)) {
+    return { allowed: true, reason: 'cross_project_transferable' };
+  }
+  return { allowed: false, reason: 'other_project' };
 }
 
 export function recordStage(db, { episode_id = null, cognition_id = null, stage, signal = null, value = null }) {
@@ -1261,8 +1415,21 @@ export function noteScopeVisible(row, { machine_id = null, project = null } = {}
  * 只允许**向前**的状态迁移（pending → merged/deferred/promoted），
  * 以及 deferred → pending 的复活。merged → pending 是**不允许**的：
  * 已经吸收进一条认知的线索如果被复活，会重新进入研究队列，造成循环。
+ *
+ * ## deferred 的三种原因（用户 2026-12-10 评审 P1 第 3 条）
+ *
+ * "研究没出结论"其实是三件不同的事，必须分开：
+ *
+ * | defer_reason | 含义 | 该不该再试 |
+ * |---|---|---|
+ * | `no_conclusion` | 研究正常跑完，但没找到答案 | 也许（材料到了就能查清） |
+ * | `budget_exhausted` | 预算/轮数用完了，没来得及查 | **该**（换个预算再来） |
+ * | `provider_failed` | 模型服务故障 | **该**（下次还会遇到） |
+ *
+ * 混在一起的后果：provider 故障导致的暂缓看起来像"这条线索没价值"，
+ * 于是永远不会被重试 —— 但它本来只是**没查成**。
  */
-export function updateNoteStatus(db, id, status, { merged_into = null } = {}) {
+export function updateNoteStatus(db, id, status, { merged_into = null, defer_reason = null } = {}) {
   if (!NOTE_STATUSES.has(status)) throw new Error(`未知 note status: ${status}`);
   const row = db.prepare('SELECT * FROM cognition_note WHERE id = ?').get(String(id ?? ''));
   if (!row) return { action: 'not_found', id };
@@ -1275,16 +1442,75 @@ export function updateNoteStatus(db, id, status, { merged_into = null } = {}) {
   const now = Date.now();
   db.prepare(
     `UPDATE cognition_note SET status = ?, merged_into = ?, updated_at = ?,
-       deferred_at = ?, seeded_at = ? WHERE id = ?`,
+       deferred_at = ?, seeded_at = ?, defer_reason = ? WHERE id = ?`,
   ).run(
     status,
     status === 'merged' ? (merged_into ?? row.merged_into ?? null) : null,
     now,
     status === 'deferred' ? now : null,
     status === 'promoted' ? now : null,
+    status === 'deferred' ? (defer_reason ?? row.defer_reason ?? null) : null,
     id,
   );
-  return { action: 'updated', id, status };
+  return { action: 'updated', id, status, defer_reason: defer_reason ?? null };
+}
+
+/**
+ * 找出**值得再试**的暂缓线索。
+ *
+ * 用户 2026-12-10 评审 P1 第 3 条："让暂缓线索参与后续相关材料的检索，
+ * 而不是按时间强制复活。出现新证据、相关问题或新的反思机会时，
+ * 由模型判断是否值得继续。"
+ *
+ * ⇒ **不按时间复活**。这里只按**原因**给出候选：
+ *
+ *   - `provider_failed` / `budget_exhausted` ⇒ 失败导致的暂缓，
+ *     **本来就没查成**，应该重试（但仍要等有新材料，否则是空转）。
+ *   - `no_conclusion` ⇒ 真的查过但没答案 ⇒ 除非有新材料，否则不重试。
+ *
+ * "有新材料"的判据：`related_refs` 指向的经历里，**出现了暂缓之后的新经历**。
+ * 那是确定性的、可复算的。
+ *
+ * @param {object} db
+ * @param {object} [opts]
+ * @param {number} [opts.since] - 只看这个时间之后的新经历（默认：暂缓时间）
+ * @param {number} [opts.limit]
+ * @returns {Array<object>} 候选线索
+ */
+export function listRetryableNotes(db, { since = 0, limit = 20 } = {}) {
+  const rows = db.prepare(
+    `SELECT * FROM cognition_note
+      WHERE status = 'deferred'
+      ORDER BY deferred_at ASC LIMIT ?`,
+  ).all(limit * 4);
+  const out = [];
+  for (const row of rows) {
+    // 失败导致的暂缓：本来就没查成 → 优先级最高。
+    const retryable = row.defer_reason === 'provider_failed'
+      || row.defer_reason === 'budget_exhausted';
+    let refs = [];
+    try { refs = JSON.parse(row.related_refs ?? '[]'); } catch { refs = []; }
+    const sessions = [...new Set(refs.map((r) => String(r).split(':')[0].split('#')[0]).filter(Boolean))];
+    // 有没有**暂缓之后**的新经历？
+    let newMaterial = 0;
+    if (sessions.length) {
+      const placeholders = sessions.map(() => '?').join(',');
+      newMaterial = db.prepare(
+        `SELECT COUNT(*) AS n FROM episode
+          WHERE session_id IN (${placeholders}) AND started_at > ?`,
+      ).get(...sessions, row.deferred_at ?? row.updated_at ?? 0).n;
+    }
+    if (retryable || newMaterial > 0) {
+      out.push({
+        ...row,
+        related_refs: refs,
+        retry_reason: retryable ? `deferred_reason:${row.defer_reason}` : 'new_material',
+        new_material: newMaterial,
+      });
+    }
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 /** 线索计数（按状态），供 report / nightly 观测。 */

@@ -23,7 +23,9 @@
  * （§3.3 约束 2）—— 这里只做过滤，不做提权。
  */
 import { config } from '../config.mjs';
-import { openStore, searchCognition, getCognition, cognitionNeighbors, scopeVisible } from '../store/db.mjs';
+import {
+  openStore, searchCognition, getCognition, cognitionNeighbors, scopeVisible, decideAccess,
+} from '../store/db.mjs';
 import { machineId } from '../collector/collect.mjs';
 
 function arg(name, fallback = null) {
@@ -141,8 +143,33 @@ try {
     const row = getCognition(db, id);
     if (!row) fail(`没有这个 id 的认知: ${id}`, 3);
 
-    // get 按 id 直接取，不再套作用域 —— 但作用域信息必须返回，
-    // 让调用方自己判断这条对它是否适用（§3.3 约束 4）。
+    // 2026-12-10（用户评审 P1 第 6 条）：**访问权限**与"适用范围"是两件事。
+    //
+    // 原来这里直接返回完整正文，只附一条"作用域不匹配"的提醒 ——
+    // 那不是隔离，只是提醒。现在按 decideAccess 判断：
+    //   无权读 ⇒ 只返回元信息（id/kind/scope/status），**不给正文**
+    //   有权读 ⇒ 给正文，并单独说明"适不适用于这里"
+    const access = decideAccess(row, { machine_id: machine, project });
+    if (!access.allowed) {
+      console.log(JSON.stringify({
+        ok: true,
+        denied: true,
+        reason: access.reason,
+        item: {
+          id: row.id,
+          kind: row.kind,
+          status: row.status,
+          scope: row.scope,
+          machine_id: row.machine_id ?? null,
+          project: row.project ?? null,
+          access_level: row.access_level ?? 'open',
+        },
+        note: '这条认知不在你的可读范围内，因此不返回正文。'
+          + '如果确实需要它，那是授权问题，不是检索问题。',
+      }, null, 2));
+      process.exit(0);
+    }
+
     const { text, truncated } = clip(row.content, maxChars);
     const out = {
       ok: true,
@@ -163,16 +190,30 @@ try {
         evidence_refs: row.evidence_refs ?? [],
         supersedes: row.supersedes ?? null,
         updated_at: row.updated_at ?? null,
+        access_level: row.access_level ?? 'open',
       },
+      // **适用范围**（与上面的访问权限分开）：
       scope_visible_here: scopeVisible(row, { machine_id: machine, project }),
+      access_reason: access.reason,
       relations: [],
     };
 
     if (has('relations')) {
-      out.relations = cognitionNeighbors(db, id, { limit: 12 });
+      // 关联节点的展开**也必须过访问权限** ——
+      // 否则"get 一条可读的 + relations"就能把不可读的邻居顺带拉出来。
+      out.relations = cognitionNeighbors(db, id, {
+        limit: 12,
+        accessCtx: { machine_id: machine, project },
+      });
+      const deniedCount = out.relations.filter((r) => r.denied).length;
+      if (deniedCount) {
+        out.relations_note =
+          `${deniedCount} 个关联节点不在可读范围内，已隐去正文（只保留 id 与关系）。`;
+      }
     }
     if (!out.scope_visible_here) {
-      out.note = '这条认知的作用域与当前机器/项目不匹配——引用前先确认它是否适用于这里。';
+      out.note = '这条认知的**适用范围**与当前机器/项目不匹配——'
+        + '内容可读，但引用前先确认它是否适用于这里。';
     }
     if (row.status !== 'active') {
       out.note = `${out.note ? `${out.note} ` : ''}状态是 ${row.status}，**不是已成立的事实**，只能作为待验证思路参考。`;
