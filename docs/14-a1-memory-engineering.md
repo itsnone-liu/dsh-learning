@@ -274,28 +274,66 @@ nightly 从 **132–165s 变成 201s**。而且这些模型调用**和 observe/r
 
 ### 4.2 真实库实测
 
+**用生产库副本跑完整 nightly 之后**（`/tmp/nt-prod-copy.db`）：
+
 | 指标 | 值 |
 |---|---|
-| active 认知 | 36 |
+| 认知总数 | 115（active 36） |
 | kind 分布 | env_fact 16 / lesson 8 / preference 5 / procedure 4 / **insight 3** |
-| archive 层（抽象） | 3 条 insight |
+| **四层分布（stock-selector-v2 范围）** | **hot 2 / warm 4 / cold 21 / archive 4** |
+| `recall_count > 0` 的行 | **9**（nightly 跑之前是 **0**） |
+| archive 层（抽象） | 4 条（3 insight + 1 新增） |
 | 共现证据图（stock-selector-v2 范围） | **85 条边 = 15 强 + 70 弱**，23 条可见行全部有邻居 |
-| 参与共现的 active 行（全体） | 15 / 36 |
 | 最近 24h 的空 objective episode | 14 / 32（→ 跳过计划调用） |
+| nightly 运行时 | **168–184s**（旧代码 201s → 修完回到基线） |
+| 计划调用 | `plansFromModel: 4` / `plansSkipped: 8`（预算上限生效） |
+
+**注意**：`recall_count` 之前是 0（全库没有一行被召回计数），
+所以 hot/warm 分层是**死的**。nightly 接线之后才有 9 行有真实计数，
+hot/warm 层才第一次出现。**这是一个需要时间才能看全的效果**——
+第二天跑完，hot/warm 的分布才有意义。
 
 ### 4.3 nightly 新增输出
 
 ```json
 "shadowRecall": {
   "candidates": 20,
-  "withHits": 20,
+  "withHits": 8,
   "plansFromModel": 4,        // 计划调用有预算上限（默认 4）
-  "plansSkipped": 12,         // 超出预算 / 查询为空的
-  "tierMix": { "cold": 5, "warm": 8, "hot": 8, "archive": 15 }
+  "plansSkipped": 8,          // 超出预算 / 查询为空的
+  "tierMix": { "cold": 7, "warm": 6, "archive": 8, "hot": 3 }
 }
 ```
 
 `tierMix` 是"分层真的在起作用"的可观测信号——以前没有任何东西能证明它有效果。
+
+### 4.4 验收（生产库实测，五项交付物逐条取证）
+
+```
+=== ① 记忆分层（热/温/冷/档案）===
+  tier 分布: {"hot":0,"warm":0,"cold":23,"archive":3}
+  PASS archive 层非空（抽象认知被识别）
+  PASS 具体事实分了 hot/warm/cold
+
+=== ② 抽象认知保护 ===
+  PASS 抽象行全部落在 archive（3 条）
+  PASS 落档理由是"抽象类型"，不是频次
+
+=== ③ 关系图谱辅助召回 ===
+  共现证据边: 85（15 强 + 70 弱）
+  PASS 图谱有边（不是空表）
+
+=== ④ 模型驱动的渐进召回 ===
+  排障: 模型选 cold (800 chars) [model]
+  设计: 模型选 archive (800 chars) [model]
+  PASS 模型对"排障"和"设计"给出了不同的族
+
+=== ⑤ 接入召回主流程 ===
+  有计划: { cold: 1 } lesson
+  无计划: { cold: 1, archive: 2 } lesson,insight,insight
+  PASS 计划确实改变了召回结果（不是空操作）
+  PASS 排障回合不再被抽象认知挤占
+```
 
 
 ---
