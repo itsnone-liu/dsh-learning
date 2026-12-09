@@ -225,7 +225,16 @@ const reflection = { ran: false, skipped: null, outcome: null, opportunityCounts
     reflection.skipped = 'not_due';
     reflection.next_at = lastAt + intervalMs;
   } else {
-    const stats = await runReflection(db, config, { opportunity });
+    // ⚠️ 必须传 machine_id —— 否则**跨机防线整个失效**。
+    //
+    // nightly 收集多台机器的 episode，但**反思是这台机器的 agent 做的**，
+    // 所以材料的作用域是本机（+ 事件指定的焦点项目）。
+    // 实测（2026-12-10）：不传时 `crossMachineSkipped: 0`，
+    // 别的机器的 digest（含路径）全被加载。
+    const stats = await runReflection(db, config, {
+      opportunity,
+      machine_id: machineId(),
+    });
     reflection.ran = true;
     reflection.outcome = stats.outcome;
     reflection.action = stats.action ?? null;
@@ -239,8 +248,11 @@ const reflection = { ran: false, skipped: null, outcome: null, opportunityCounts
       : null;
     // 只在**真的完成了一次反思**时推进间隔。
     // 失败不推进 ⇒ 下次再试；"不需要改变"推进 ⇒ 它是一次完整的反思。
+    // ⚠️ `invalid`（反思结果校验失败）**不算完成**（用户 2026-12-10 审阅第 6 条）。
+    // 原来它不在排除列表里 ⇒ 一次没通过校验的反思推进了间隔 ⇒ 下周不再试。
     const completed = stats.outcome
-      && !['error', 'parse_error', 'provider_blocked', 'skipped'].includes(stats.outcome);
+      && !['error', 'parse_error', 'invalid', 'provider_blocked', 'skipped']
+        .includes(stats.outcome);
     if (completed) {
       setMeta(db, REFLECT_LAST_AT_KEY, Date.now());
       reflection.next_at = Date.now() + intervalMs;

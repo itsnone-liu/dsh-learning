@@ -57,12 +57,16 @@ export const OPPORTUNITY_STATUSES = new Set(['pending', 'reviewed', 'deferred'])
 /**
  * 事件的稳定 id。
  *
- * 只由 (项目, 阶段/任务, 类型) 决定 —— **不含内容**。
+ * 由 (agent_scope, 项目, 阶段/任务, 类型) 决定 —— **不含内容**。
  * 因为"同一阶段的重复通知"就是同一个 id，靠内容指纹区分强弱。
+ *
+ * ⚠️ 2026-12-10（用户审阅第 6 条）：**必须包含 agent_scope**。
+ * 原来不含 ⇒ 两个 Agent（或两个同名项目）会产生**相同的 id** ⇒
+ * 事件互相覆盖、A 的事件被 B 的"更新"掉。
  */
-export function opportunityId({ project_id = '', task_or_stage_id = '', type = '' }) {
+export function opportunityId({ agent_scope = '', project_id = '', task_or_stage_id = '', type = '' }) {
   const h = createHash('sha1')
-    .update(`${project_id}|${task_or_stage_id}|${type}`)
+    .update(`${agent_scope}|${project_id}|${task_or_stage_id}|${type}`)
     .digest('hex')
     .slice(0, 12);
   return `opp_${h}`;
@@ -97,7 +101,10 @@ export function recordOpportunity(db, rec) {
 
   const projectId = String(rec.project_id ?? '').trim();
   const taskId = String(rec.task_or_stage_id ?? '').trim();
-  const id = opportunityId({ project_id: projectId, task_or_stage_id: taskId, type });
+  const agentScope = String(rec.agent_scope ?? 'user').trim();
+  const id = opportunityId({
+    agent_scope: agentScope, project_id: projectId, task_or_stage_id: taskId, type,
+  });
   const evidence = Array.isArray(rec.evidence_refs) ? rec.evidence_refs.map(String) : [];
   const digest = contentDigest(summary, evidence);
   const now = Date.now();
@@ -130,7 +137,7 @@ export function recordOpportunity(db, rec) {
      VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`,
   ).run(
     id,
-    rec.agent_scope ?? 'user',
+    agentScope,
     projectId || null,
     taskId || null,
     type,

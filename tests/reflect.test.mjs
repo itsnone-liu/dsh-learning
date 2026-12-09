@@ -134,22 +134,34 @@ test('gap：落成一条线索（不是一条认知）', () => {
   db.close();
 });
 
-test('correction：目标存在 ⇒ 标为待复核（不是直接退役）', () => {
+test('correction：**不降级**，只记录复核请求（用户 2026-12-10 审阅第 6 条）', () => {
+  // 原来这里直接把 active 降成 candidate。问题是**反思没有证据**：
+  //   - 反思是判断，它看到的材料（digest 摘要）本来就是二手的；
+  //   - 一条认知可能只在某个作用域里错，而模型没有那作用域的完整信息；
+  //   - 没有证据就降级 ⇒ 一次不准确的反思就能让一条有效认知失效。
+  //
+  // 用户建议："先记录复核请求，依据进一步研究决定是否降级"。
   const db = fixture();
   const res = persistReflection(db, {
     outcome: 'correction',
     reason: '后来的证据否定了它',
     target: 'cog_x',
     why_wrong: '实际上不成立',
+    evidence: ['s1:1'],
   }, { machine_id: 'M', project: 'P' });
-  assert.equal(res.action, 'correction_requested');
+  assert.equal(res.action, 'review_requested');
   const row = db.prepare('SELECT status, retired_reason FROM cognition WHERE id = ?').get('cog_x');
-  assert.equal(row.status, 'candidate', '待复核 ⇒ 退回 candidate，不是直接 retired');
-  assert.match(row.retired_reason, /pending_correction/);
+  assert.equal(row.status, 'active', '反思本身不构成证据 ⇒ 不得降级');
+  assert.equal(row.retired_reason, null, '也不该留下 retired_reason');
+  // 但复核请求必须落成线索（进研究材料，由常规研究去查证）
+  assert.ok(res.note_id, '复核请求要落成线索');
+  const note = db.prepare('SELECT * FROM cognition_note WHERE id = ?').get(res.note_id);
+  assert.ok(note, '线索必须在库里');
+  assert.match(note.content, /进一步研究/);
   db.close();
 });
 
-test('correction：目标不存在 ⇒ 退化成 gap（记线索）', () => {
+test('correction：目标不存在 ⇒ 同样只记复核请求', () => {
   const db = fixture();
   const res = persistReflection(db, {
     outcome: 'correction',
@@ -158,7 +170,7 @@ test('correction：目标不存在 ⇒ 退化成 gap（记线索）', () => {
     why_wrong: '编的 id',
     evidence: ['s1:1'],
   }, { machine_id: 'M', project: 'P' });
-  assert.equal(res.action, 'clue_recorded');
+  assert.equal(res.action, 'review_requested');
   assert.ok(res.note_id);
   db.close();
 });
@@ -301,4 +313,112 @@ test('提示词说明五种结果，且明确 sufficient 是合法答案', () =>
     prompt.includes('不需要改变') || prompt.includes('sufficient'),
     '必须明确"不需要改变"是合法答案',
   );
+});
+
+// ── 作用域继承（用户 2026-12-10 审阅第 6 条）─────────────────────
+
+test('反思产出的认知继承项目作用域（不再一律 machine 级）', () => {
+  const db = fixture();
+  const res = persistReflection(db, {
+    outcome: 'abstraction',
+    reason: '三件事共享同一个结构',
+    content: '它们都在同一个状态转换点上做决策决策',
+    evidence: ['s1:1'],
+  }, { machine_id: 'M', project: 'P' });
+  assert.ok(res.cognition_id);
+  const row = db.prepare('SELECT scope, machine_id, project FROM cognition WHERE id = ?')
+    .get(res.cognition_id);
+  assert.equal(row.scope, 'project', '给了项目就该是 project 级');
+  assert.equal(row.machine_id, 'M');
+  assert.equal(row.project, 'P');
+  db.close();
+});
+
+test('没有项目时是 machine 级', () => {
+  const db = fixture();
+  const res = persistReflection(db, {
+    outcome: 'abstraction',
+    reason: '结构',
+    content: '一个足够长的共同结构描述内容在这里',
+    evidence: ['s1:1'],
+  }, { machine_id: 'M', project: null });
+  const row = db.prepare('SELECT scope FROM cognition WHERE id = ?').get(res.cognition_id);
+  assert.equal(row.scope, 'machine');
+  db.close();
+});
+
+// ── 与开放式认知重构研究循环的连接（用户 2026-12-10 审阅第 3 条）──
+
+test('reconstruct + needs_research ⇒ 进入多轮研究循环', async () => {
+  const db = fixture();
+  let reconstructCalled = false;
+  const stats = await runReflection(db, { llm: { models: {} } }, {
+    completeFn: async () => ({
+      text: JSON.stringify({
+        outcome: 'reconstruct',
+        reason: '现有框架处理不了',
+        direction: '把承接看成状态转换而不是价格水平',
+        borrowed_from: '控制论的传递函数',
+        new_question: '承接强度对价格的敏感度函数形状是什么',
+        how_to_check: '用分钟线数据拟合',
+        needs_research: true,
+        evidence: ['s1:1'],
+      }),
+    }),
+    reconstructCompleteFn: async () => {
+      reconstructCalled = true;
+      return { text: JSON.stringify({
+        should_reconstruct: true,
+        direction: '把承接看成状态转换',
+        borrowed_from: '控制论的传递函数',
+        new_question: '敏感度函数形状是什么',
+        how_to_check: '用分钟线拟合',
+      }) };
+    },
+  });
+  assert.equal(stats.outcome, 'reconstruct');
+  assert.ok(reconstructCalled, '应该进入多轮研究循环');
+  assert.ok(stats.reconstruction, '统计里应该有研究循环的结果');
+  assert.ok(stats.reconstruction.cognition_id, '研究循环的产出应该落库');
+  db.close();
+});
+
+test('reconstruct + needs_research:false ⇒ 不进入研究循环（模型自行决定）', async () => {
+  const db = fixture();
+  let reconstructCalled = false;
+  const stats = await runReflection(db, { llm: { models: {} } }, {
+    completeFn: async () => ({
+      text: JSON.stringify({
+        outcome: 'reconstruct',
+        reason: '已经想清楚了',
+        direction: '把承接看成状态转换而不是价格水平',
+        borrowed_from: '控制论的传递函数',
+        new_question: '承接强度对价格的敏感度函数形状是什么',
+        how_to_check: '用分钟线数据拟合',
+        needs_research: false,
+        evidence: ['s1:1'],
+      }),
+    }),
+    reconstructCompleteFn: async () => {
+      reconstructCalled = true;
+      return { text: '{}' };
+    },
+  });
+  assert.equal(stats.outcome, 'reconstruct');
+  assert.equal(reconstructCalled, false, '模型说不需要进一步研究 ⇒ 不跑');
+  db.close();
+});
+
+test('非 reconstruct 的结果不进入研究循环', async () => {
+  const db = fixture();
+  let reconstructCalled = false;
+  const stats = await runReflection(db, { llm: { models: {} } }, {
+    completeFn: async () => ({
+      text: JSON.stringify({ outcome: 'sufficient', reason: '体系够用' }),
+    }),
+    reconstructCompleteFn: async () => { reconstructCalled = true; return { text: '{}' }; },
+  });
+  assert.equal(stats.outcome, 'sufficient');
+  assert.equal(reconstructCalled, false);
+  db.close();
 });

@@ -38,6 +38,7 @@
 import { complete, LlmError, isContentBlocked, withModel } from './llm.mjs';
 import { withProvider } from './llm.mjs';
 import { gatherFacts } from './reconstruct.mjs';
+import { loadExperiences } from './materials.mjs';
 import {
   insertCognition, recordStage, recordTrail, getCognitionById, listNotes,
   updateNoteStatus, noteCounts,
@@ -120,6 +121,15 @@ export const REFLECTION_PROMPT = `你是一个在长期工作中积累了大量�
 
 **"不需要改变"是一个完全合法且经常正确的答案。** 不要为了产出而产出。
 
+如果你判断 outcome 是 **reconstruct**，还要决定**要不要继续深入研究**：
+
+- 加 「needs_research: true」 —— 这个方向值得用多轮研究去查证
+  （用只读工具查经历、找反例、确认借用结构的适用边界），再形成框架。
+- 加 「needs_research: false」 —— 你**已经**能给出这个方向了，
+  进一步研究不会增加认识。（一次反思就够，不需要强制再跑一轮研究。）
+
+省略这个字段视为 true。
+
 选择 **outcome**：
 
 - **"sufficient"** —— 现有体系足够有效，这次回顾没有发现需要改变的东西。
@@ -150,6 +160,7 @@ export const REFLECTION_PROMPT = `你是一个在长期工作中积累了大量�
   "new_question": "outcome=reconstruct 时：当前体系推不出的新问题（必填）",
   "how_to_check": "outcome=reconstruct 时：怎么检验它（必填）",
   "origin": "induction（从我们的经历归纳）| analogy（借了别的领域的结构）| external（来自外部资料）",
+  "needs_research": true,
   "evidence": ["session-abc:12", "session-def:40"],
   "confidence": 0.0-1.0
 }}
@@ -267,32 +278,37 @@ export function persistReflection(db, reflection, { machine_id = null, project =
   }
 
   if (outcome === 'correction') {
-    // 已有认识错了 ⇒ **不直接 retire**，标记待复核。
+    // 已有认识可能错了 ⇒ **只记录复核请求，不降级**。
     //
-    // 为什么不是直接退役：一条认知可能只在**某个作用域**里错了，
-    // 而模型没有那���作用域的完整信息。直接 retire 是破坏性的。
+    // ⚠️ 2026-12-10（用户审阅第 6 条）：原来这里直接把 active 降成 candidate。
+    // 问题是**反思没有证据**：
+    //   - 反思是**判断**，它看到的材料（digest 摘要）本来就是二手的；
+    //   - 一条认知可能只在**某个作用域**里错了，而模型没有那作用域的完整信息；
+    //   - 没有证据就降级 ⇒ 一次不准确的反思就能让一条有效认知失效。
+    //
+    // ⇒ 降级应该**依据进一步研究**决定，而不是依据一次回顾。
+    // 所以这里落成一条**待复核的线索**（进研究材料，由常规研究去查证）。
     const target = String(reflection.target ?? '').trim();
     const row = target ? getCognitionById(db, target) : null;
-    if (row) {
-      db.prepare(
-        `UPDATE cognition SET status = 'candidate', retired_reason = ?, updated_at = ?
-          WHERE id = ? AND status = 'active'`,
-      ).run(`pending_correction: ${clip(reflection.why_wrong, 200)}`, now, target);
-      recordStage(db, { cognition_id: target, stage: 'reflect', signal: 'correction_requested', value: 1 });
-      result.action = 'correction_requested';
-      result.id = target;
-    } else {
-      // 目标不存在（模型编了个 id，或那条已被退役）⇒ 退化成 gap
-      const noteId = insertNoteClue(db, {
-        question: `复核请求：${clip(reflection.target ?? '(未指明)', 80)}`,
-        content: `反思认为某条认知是错的，但目标不存在或不可见：${clip(reflection.why_wrong ?? reflection.reason, 400)}`,
-        related_refs: (reflection.evidence ?? []).map(String),
-        machine_id, project,
-      });
-      recordStage(db, { stage: 'reflect', signal: 'correction_target_missing', value: 1 });
-      result.note_id = noteId;
-      result.action = 'clue_recorded';
-    }
+    const noteId = insertNoteClue(db, {
+      question: `复核请求：${clip(reflection.target ?? '(未指明)', 80)}`,
+      content: `反思认为某条认知可能是错的（${clip(reflection.why_wrong ?? reflection.reason, 400)}）。`
+        + '需要进一步研究查证后再决定是否降级 —— 反思本身不构成证据。',
+      related_refs: [
+        ...(reflection.evidence ?? []).map(String),
+        ...(row ? [row.id] : []),
+      ],
+      machine_id, project,
+    });
+    recordStage(db, {
+      cognition_id: row?.id ?? null,
+      stage: 'reflect',
+      signal: row ? 'correction_review_requested' : 'correction_target_missing',
+      value: 1,
+    });
+    result.note_id = noteId;
+    result.action = 'review_requested';
+    result.id = row?.id ?? null;
     return result;
   }
 
@@ -306,9 +322,19 @@ export function persistReflection(db, reflection, { machine_id = null, project =
     result.action = 'rejected';
     return result;
   }
+  // ⚠️ 2026-12-10（用户审阅第 6 条）：**作用域要正确继承**。
+  //
+  // 原来固定 `scope: 'machine'` —— 反思产生的认知一律是 machine 级，
+  // 丢掉了项目维度。改成：
+  //   - 给了项目 ⇒ project 级（更精确，别人看不到）
+  //   - 没给项目 ⇒ machine 级（这个 agent 的所有项目都能用）
+  //
+  // ⚠️ 注意 `applyCandidate` 里 scope='project' 时会用 `ctx.project`，
+  // 所以 machine_id / project 都要传对。
+  const scope = project ? 'project' : 'machine';
   const candidate = {
     kind,
-    scope: 'machine',
+    scope,
     confidence: Math.max(0, Math.min(1, Number(reflection.confidence ?? 0.5))),
     content: clip(content, kind === 'framework' ? 1200 : 800),
     evidence: (reflection.evidence ?? []).map(String),
@@ -322,7 +348,9 @@ export function persistReflection(db, reflection, { machine_id = null, project =
     candidate.counterexample = `借自：${String(reflection.borrowed_from ?? '').slice(0, 200)}`;
   }
   const applied = applyCandidate(db, candidate, {
-    machine_id, project, episode_id: null,
+    machine_id: machine_id ?? resolveMachineId(db),
+    project: project ?? null,
+    episode_id: null,
   });
   recordStage(db, {
     cognition_id: applied.id ?? null,
@@ -333,6 +361,26 @@ export function persistReflection(db, reflection, { machine_id = null, project =
   result.cognition_id = applied.id ?? null;
   result.action = applied.action;
   return result;
+}
+
+/**
+ * 解析一个可用于作用域的 machine id。
+ *
+ * 反思可能没有显式的 machine_id（调用方没给）—— 但 machine 级认知
+ * 必须有 machine_id，否则它在别的机器上不可见，等于白存。
+ *
+ * 取库里出现最多的那个 machine（这个 agent 自己的机器），
+ * 拿不到就退回 null（user 级认知不需要）。
+ */
+export function resolveMachineId(db) {
+  const row = db.prepare(
+    'SELECT machine_id, COUNT(*) n FROM cognition WHERE machine_id IS NOT NULL GROUP BY machine_id ORDER BY n DESC LIMIT 1',
+  ).get();
+  if (row?.machine_id) return row.machine_id;
+  const ep = db.prepare(
+    'SELECT machine_id FROM episode WHERE machine_id IS NOT NULL GROUP BY machine_id ORDER BY COUNT(*) DESC LIMIT 1',
+  ).get();
+  return ep?.machine_id ?? null;
 }
 
 /** 写一条线索（反思发现的缺口/待复核项）。 */
@@ -370,9 +418,43 @@ export async function runReflection(db, cfg, opts = {}) {
   const dryRun = opts.dryRun === true;
   const completeFn = opts.completeFn ?? complete;
   const opportunity = opts.opportunity ?? null;
-  const facts = gatherFacts(db);
+
   // 机会事件（方案 §6.3）提供**这次反思的焦点**：它说的是"什么值得回顾"，
   // 而不是泛泛地"回顾一下"。所以它进材料的第一位。
+  const focusProjects = [];
+  if (opportunity?.project_id) focusProjects.push(opportunity.project_id);
+
+  // ⚠️ **实践经历必须自己加载**（用户 2026-12-10 审阅第 2 条）。
+  //
+  // `gatherFacts(db)` 不传 experiences ⇒ **experiences 恒为空**。
+  // 那样反思只能看到 troubles（**失败**）+ cognitions + leads ——
+  // 而任何真实工作都会记录中间失败，所以模型看到的全是"这个体系总在出问题"，
+  // 看不到"它实际上怎么把事做成的"。
+  //
+  // 用户举的例子很准：**"视频短剧生产过程中的分层投影"那个抽象，
+  // 依赖的不是失败日志，而是对整个生产体系的长期实践和整体理解。**
+  //
+  // ⇒ 复用已有的 session digest（实测真实库有 500 个 session、132 万字符），
+  // **不新建经验收集机制**。
+  const machine_id = opts.machine_id ?? null;
+  const project = opts.project ?? null;
+  const loaded = loadExperiences(db, {
+    machine_id,
+    project,
+    focusProjects,
+    limit: opts.experienceLimit ?? 12,
+    windowDays: opts.experienceWindowDays ?? 45,
+  });
+
+  const facts = gatherFacts(db, {
+    experiences: loaded.experiences.map((e) => ({
+      session: e.session_id,
+      project: e.project,
+      outcome: e.outcome,
+      summary: e.summary,
+    })),
+  });
+
   if (opportunity) {
     facts.opportunity = {
       id: opportunity.id,
@@ -390,6 +472,7 @@ export async function runReflection(db, cfg, opts = {}) {
     provider, degraded, reason: reason || null,
     calls: 0, outcome: null, error: null,
     problems: [], cognition_id: null, note_id: null, action: null,
+    material: loaded.stats,
   };
 
   // 材料够不够？材料全空就没有可回顾的东西 —— 这不是"反思结果是 sufficient"，
@@ -488,6 +571,28 @@ export async function runReflection(db, cfg, opts = {}) {
     stats.action = persisted.action;
   }
 
+  // ── 与开放式认知重构研究循环连接（用户 2026-12-10 审阅第 3 条）──────
+  //
+  // 反思负责**发现**值得重新认识的问题；重构负责**深入研究**这个问题。
+  //
+  // 为什么需要这一层：原来的 `reconstruct` outcome 是"单次判断直接提出
+  // 一个框架并落库"——那不是重构，是**一次猜测**。而我们已经有一个允许多轮
+  // 自主查询、联想、质疑、修订的 `researchReconstruction()` 模块
+  // （用 reconstruct provider，默�� llmapi/gemini-4-neon）。
+  //
+  // ⚠️ **模型自行决定是否继续探索**（用户明确要求）：
+  // 如果一次反思就产生了很有价值的认识，没有必要强制再跑多轮研究。
+  // 所以由**模型自己**在反思结论里说"需要进一步研究"才启动研究循环。
+  if (!dryRun && reflection.outcome === 'reconstruct' && reflection.needs_research !== false) {
+    stats.reconstruction = await runReconstructionResearch(db, cfg, {
+      facts,
+      reflection,
+      machine_id: opts.machine_id ?? null,
+      project: opts.project ?? null,
+      completeFn: opts.reconstructCompleteFn,
+    });
+  }
+
   // 留痕：这次反思问了什么、看到什么、得出什么结论。
   recordTrail(db, {
     seed_kind: 'reflect', seed_ref: 'periodic',
@@ -515,6 +620,103 @@ export function buildReflectionPrompt(facts) {
     .replace('{troubles}', fmt(facts.troubles))
     .replace('{leads}', fmt(facts.leads))
     .replace('{compare}', fmt(facts.compare));
+}
+
+/**
+ * 反思 → 开放式认知重构研究循环（用户 2026-12-10 审阅第 3 条）。
+ *
+ * ## 分工
+ *
+ *   反思（reflect）  →  **发现**值得重新认识的问题
+ *   重构（reconstruct）→ **深入研究**这个问题（多轮自主查询、联想、质疑、修订）
+ *
+ * 原来 `reconstruct` outcome 是"单次判断直接提出一个框架并落库" ——
+ * 那不是重构，是**一次猜测**。现在它进 `researchReconstruction()`：
+ * 那个模块允许模型用只读工具（ep.search / cog.search / sess.digest …）
+ * 查证、找反例、确认借用结构的适用边界，最后才提出框架。
+ *
+ * ## 模型自行决定（用户明确要求）
+ *
+ * 反思结论里带 `needs_research: false` ⇒ **不启动**研究循环。
+ * 一次反思就产生了很有价值的认识时，没有必要强制再跑多轮。
+ *
+ * ## 落库
+ *
+ * 研究循环的提案走 `persistFramework` —— 与认知重构模块同一套判据：
+ * 缺 `new_question` / `how_to_check` 就不算框架，**只能是 candidate**。
+ *
+ * @returns {Promise<object>} 研究循环的统计 + 提案
+ */
+export async function runReconstructionResearch(db, cfg, {
+  facts, reflection, machine_id = null, project = null, completeFn = null,
+} = {}) {
+  const { researchReconstruction, persistFramework, validateProposal } = await import('./reconstruct.mjs');
+  const stats = {
+    ran: false, provider: null, degraded: false, calls: 0, toolCalls: 0,
+    proposal: null, problems: [], error: null, cognition_id: null,
+  };
+
+  // 重构模块用的是自己的材料组装器 —— 但**实践经历要用我们加载的**，
+  // 否则它又会回到"只有失败"的材料里（那正是这次要修的问题）。
+  const reconFacts = {
+    ...facts,
+    experiences: facts.experiences ?? [],
+  };
+
+  let res;
+  try {
+    res = await researchReconstruction(db, cfg, reconFacts, {
+      ...(completeFn ? { completeFn } : {}),
+    });
+  } catch (error) {
+    stats.error = error?.message ?? String(error);
+    recordStage(db, { stage: 'reflect', signal: 'reconstruct:error', value: 0 });
+    return stats;
+  }
+
+  stats.ran = true;
+  stats.provider = res.provider;
+  stats.degraded = res.degraded;
+  stats.calls = res.calls;
+  stats.toolCalls = res.toolCalls;
+  stats.proposal = res.proposal;
+  stats.problems = res.problems ?? [];
+
+  if (!res.proposal) {
+    // 研究循环没有产出提案（"不需要改变"也是一个合法答案）。
+    recordStage(db, { stage: 'reflect', signal: 'reconstruct:no_proposal', value: 0 });
+    return stats;
+  }
+
+  const problems = validateProposal(res.proposal);
+  if (problems.length) {
+    stats.problems = problems;
+    recordStage(db, { stage: 'reflect', signal: 'reconstruct:invalid', value: 0 });
+    return stats;
+  }
+
+  // 落库：走认知重构模块的 persistFramework（同一套判据：只能是 candidate）。
+  const persisted = persistFramework(db, res.proposal, {
+    machine_id,
+    project,
+    evidenceRefs: (reflection.evidence ?? []).map(String),
+  });
+  stats.cognition_id = persisted.id ?? null;
+  recordStage(db, {
+    cognition_id: stats.cognition_id,
+    stage: 'reflect',
+    signal: `reconstruct:${persisted.action}`,
+    value: 0,
+  });
+  // 留痕：研究循环的提问与结论（可追溯"这个框架是怎么来的"）。
+  recordTrail(db, {
+    seed_kind: 'reflect', seed_ref: 'reconstruct',
+    question: clip(reflection.reason ?? reflection.direction ?? '', 300),
+    conclusion: 'reconstruct_proposal',
+    cognition_id: stats.cognition_id,
+    note: clip(JSON.stringify(res.proposal), 1200),
+  });
+  return stats;
 }
 
 export { listNotes, noteCounts, updateNoteStatus };

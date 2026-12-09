@@ -29,6 +29,7 @@ import { config } from '../config.mjs';
 import { openStore, getMeta, setMeta, recordStage } from '../store/db.mjs';
 import { runReflection } from '../learner/reflect.mjs';
 import { listTrail } from '../store/db.mjs';
+import { machineId } from '../collector/collect.mjs';
 import {
   recordOpportunity, listOpportunities, updateOpportunityStatus, opportunityCounts,
 } from '../store/opportunity.mjs';
@@ -80,6 +81,14 @@ const cmd = positionals[0] ?? 'run';
 /** 间隔用的 meta key。 */
 const LAST_AT_KEY = 'reflect_last_at';
 
+/** 本机标识（事件作用域的默认值）。 */
+const machine = String(arg('machine', '') || machineId());
+/** 当前项目（可选）：限定材料优先取哪个项目的。 */
+const project = (() => {
+  const v = arg('project', null);
+  return typeof v === 'string' ? v : null;
+})();
+
 const db = openStore(config.dbPath);
 
 function fail(message, code = 2) {
@@ -100,6 +109,13 @@ try {
       const evidence = typeof evidenceRaw === 'string'
         ? evidenceRaw.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
         : [];
+      // ⚠️ agent_scope 参与事件的 id（2026-12-10 用户审阅第 6 条）：
+      // 多个 Agent 共用同一个库时，不同 Agent 的同名项目必须**不碰撞**。
+      // 默认用本机 machine id —— 那就是"哪个 agent"的天然标识。
+      const scopeRaw = arg('scope', null);
+      const agentScope = (typeof scopeRaw === 'string' && scopeRaw)
+        ? scopeRaw
+        : (String(arg('machine', '') || '') || machine);
       try {
         const res = recordOpportunity(db, {
           type,
@@ -107,7 +123,7 @@ try {
           project_id: typeof projectId === 'string' ? projectId : null,
           task_or_stage_id: typeof stage === 'string' ? stage : null,
           evidence_refs: evidence,
-          agent_scope: String(arg('scope', 'user') ?? 'user'),
+          agent_scope: agentScope,
         });
         console.log(JSON.stringify({ ok: true, ...res }, null, 2));
         process.exit(0);
@@ -200,7 +216,16 @@ try {
     process.exit(0);
   }
 
-  const stats = await runReflection(db, config, { dryRun, opportunity });
+  const stats = await runReflection(db, config, {
+    dryRun,
+    opportunity,
+    // ⚠️ 必须传 machine_id —— 否则**跨机防线整个失效**：
+    // `loadExperiences` 用它判断"这是不是别的机器的材料"。
+    // 实测（2026-12-10）：不传时 `crossMachineSkipped: 0`，
+    // 别的机器的 digest（含路径）全被加载进来了。
+    machine_id: machine,
+    project,
+  });
 
   // 只在**真的跑了**（不是跳过、不是失败、不是 dry-run）时推进间隔。
   //
@@ -208,8 +233,15 @@ try {
   // 下次还会再试。而"不需要改变"⇒ **推进间隔**（它是一次完整的反思）。
   //
   // ⚠️ dry-run 也**不推进** —— 它什么都没做（不调模型、不写库）。
+  //
+  // ⚠️ `invalid`（**反思结果校验失败**）也**不推进**（用户 2026-12-10 审阅第 6 条）。
+  // 原来它不在排除列表里 ⇒ 一次格式没通过校验的反思被当成"完成" ⇒
+  // 间隔推进了 ⇒ 下周不会再试 ⇒ 这次反思**白做了**。
+  //
+  // "完成"的含义是"这次反思真的得出了结论"，而不是"调用返回了"。
   const completed = stats.outcome
-    && !['error', 'parse_error', 'provider_blocked', 'skipped', 'dry_run'].includes(stats.outcome);
+    && !['error', 'parse_error', 'invalid', 'provider_blocked', 'skipped', 'dry_run']
+      .includes(stats.outcome);
   if (completed && !dryRun) {
     setMeta(db, LAST_AT_KEY, Date.now());
     // 用掉的那个机会标记为已处理（避免下次重复提交给模型）。
