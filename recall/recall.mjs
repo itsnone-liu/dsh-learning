@@ -226,8 +226,19 @@ export function recall(db, req) {
 
   // The plan decides which tier is the *primary* one for this request; the
   // rest still get whatever budget their tier has.
-  const budgets = tierBudgets(maxChars, cfg);
   const primary = plan?.tier ?? null;
+
+  // ⚠️ 2026-12-09（21 例盲标评测发现的）：**计划给的字符预算必须在 recall 内部生效**。
+  //
+  // 之前计划只影响"哪一族优先"和"排序"，但总字符上限仍用调用方传的 maxChars。
+  // 于是模型说"给我 600 字符"、系统给了 1500 ⇒ 计划被无视，
+  // 召回行数暴涨、精度暴跌（实测 74 行 vs 基线 61 行，有用命中只有 5）。
+  //
+  // ⇒ 计划里的 chars 是**上限**：实际用的上限取 min(调用方的 maxChars, 计划的 chars)。
+  const effectiveMaxChars = plan?.chars
+    ? Math.min(maxChars, Math.max(100, plan.chars))
+    : maxChars;
+  const budgets = tierBudgets(effectiveMaxChars, cfg);
 
   const picked = [];
   let chars = 0;
@@ -277,7 +288,7 @@ export function recall(db, req) {
    * to prevent.
    */
   const archiveReserve = archiveHas ? budgets.archive : 0;
-  const nonArchiveBudget = Math.max(0, maxChars - archiveReserve);
+  const nonArchiveBudget = Math.max(0, effectiveMaxChars - archiveReserve);
 
   // The pool for the non-archive tiers: their own shares plus every empty
   // tier's share (so an empty tier never holds budget hostage).
@@ -297,8 +308,32 @@ export function recall(db, req) {
   const weightOf = (tier) => {
     if (tier === 'archive') return 0;
     const base = budgets[tier] / weightSum;
-    return primary === tier ? base * 3 : base;
+    if (primary === tier) return base * 3;
+    // ⚠️ 2026-12-09（21 例盲标评测发现的）：**cold 不能按比例拿走空出来的份额**。
+    //
+    // 实测：真实库里几乎所有行都是 cold（没有真实使用计数 ⇒ hot/warm 是空的），
+    // 于是"空出来的 hot+warm 份额按比例重分"全部落到 cold 头上 ⇒
+    // cold 拿到几乎全部预算 ⇒ 召回行数暴涨、精度暴跌。
+    //
+    // 实测数字（问"dsh-learning 这个仓库放在哪个路径？"）：
+    //   plain BM25：3 行
+    //   A1（旧）：**8 行**（4 条路径 + 1 条 cron + 1 条 git remote + 2 条无关）
+    //
+    // ⇒ 冷行的份额**不参与重分**：空出来的份额优先给 hot/warm（它们是"真的
+    // 被用过"的行），cold 保持自己的基础份额 + 计划的 3× 加成。
+    return base;
   };
+
+  /**
+   * 空出来的份额（hot/warm 没有行时）给谁？
+   *
+   * 给**计划点名的族**，其次给 hot/warm。**不给 cold**——
+   * 否则"库里没有热记忆"这件事本身会让 cold 拿到全部预算，
+   * 而 cold 恰恰是噪声最大的一层。
+   */
+  const emptyGoesTo = primary && primary !== 'archive'
+    ? primary
+    : (tierHas('hot') ? 'hot' : (tierHas('warm') ? 'warm' : null));
 
   /**
    * Does a tier match what the model asked for?
@@ -356,7 +391,35 @@ export function recall(db, req) {
     // marginal BM25 score.
     if (row.graphShared) return true;
     // Otherwise: only the model's explicit request opens the door.
-    return wantsAbstractions;
+    if (!wantsAbstractions) return false;
+
+    // ⚠️ 2026-12-09（21 例盲标评测发现的）：**模型点名 archive 也不够**。
+    //
+    // 审阅的原话："当前注入 → 必须与当前任务相关"。
+    // 而"模型说这次要 archive"只说明**它想要抽象**，
+    // 不说明**哪一条抽象**跟当前任务有关。
+    //
+    // 实测（问"怎么让长文档的每一章都保持体例一致？"）：
+    //   stock-selector-v2 scope 里没有相关记忆，模型仍然选了 archive，
+    //   于是 3 条**完全无关**的 insight（压缩阈值、SSH 端口、child-memory-mcp）
+    //   被注入 —— 它们跟"章节体例"没有任何关系。
+    //
+    // ⇒ archive 注入需要**逐条**的相关性证据：
+    //   1. 有图谱边（同刻的共现）—— 强证据
+    //   2. 有**实际的词面命中**（BM25 排进了候选，不是采样进来的）—— 中等证据
+    //   3. 模型点名 —— **不足以**单独构成证据
+    //
+    // 采样进来的抽象行（abstractSampled，零词面命中）**不注入**，
+    // 除非这个 scope 里**只有它**可给（没有别的候选时，给一条相关的抽象
+    // 也好过什么都不给——但那也不能是三条无关的）。
+    if (row.abstractSampled) {
+      const archiveRows = groups.archive ?? [];
+      const withEvidence = archiveRows.filter((r) => !r.abstractSampled
+        || (r.relevance ?? 0) > 0 || r.graphShared);
+      // 这个 scope 里有别的抽象候选 ⇒ 采样进来的那条没有证据，不注入。
+      return withEvidence.length === 0 && archiveRows.length === 1;
+    }
+    return (row.relevance ?? 0) > 0;
   };
 
   const capFor = (tier) => {
@@ -371,7 +434,11 @@ export function recall(db, req) {
     if (!weights.length) return budgets[tier];
     const wSum = weights.reduce((sum, t) => sum + weightOf(t), 0) || 1;
     const share = Math.round((weightOf(tier) / wSum) * pool);
-    return share + Math.round(emptyShare / Math.max(1, weights.length));
+    // 空出来的份额只给一个特定的层（见 emptyGoesTo）——**不给 cold**。
+    const emptyBonus = (emptyGoesTo && emptyGoesTo === tier)
+      ? emptyShare
+      : 0;
+    return share + emptyBonus;
   };
 
   for (const tier of order) {
@@ -394,9 +461,9 @@ export function recall(db, req) {
         // and then ignored, and the archive would swallow the whole budget
         // (measured: the best-matching concrete fact was dropped in favour of
         // two abstractions).
-        const room = cap + Math.max(0, maxChars - chars - tierChars.archive);
+        const room = cap + Math.max(0, effectiveMaxChars - chars - tierChars.archive);
         if (cost > room) continue;
-        if (chars + cost > maxChars) break;
+        if (chars + cost > effectiveMaxChars) break;
       } else {
         const room = Math.max(0, cap - tierChars[tier]);
         if (room <= 0) break;

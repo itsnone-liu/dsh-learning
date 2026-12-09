@@ -1,0 +1,172 @@
+{
+  "_meta": {
+    "purpose": "轻量版召回相关性评测集（2026-12-09，审阅意见）",
+    "why": "审阅说：不建议专门投入大量人工建设 50 条以上的评测集，15–25 个真实工作案例就足够发现主要问题。",
+    "size": 21,
+    "how_built": "从生产库 /root/.dsh-learning/learning.db 的 36 条 active 认知里，挑选真实的、Agent 实际会问的问题。查询用**真实工作场景**的措辞（不是照抄记忆内容），这样测的是检索能力而不是记忆。",
+    "judging": "由一个**不知道实验臂身份**的模型做初评（盲标），少量有争议的再人工复核。评分档：2=命中且有用 / 1=命中但无关或冗余 / 0=没命中但应该有。",
+    "categories": {
+      "env_fact": "环境事实——项目路径、服务位置、运行配置",
+      "repeat_problem": "重复问题——过去已解决过的问题是否再次探索",
+      "transfer": "经验迁移——类似但表述不同的问题能否找到历史经验",
+      "methodology": "方法论应用——能否召回有价值的抽象认识",
+      "irrelevant": "无关任务——能否克制不必要的记忆注入",
+      "stale": "知识更新——新事实出现后，是否仍使用旧记忆"
+    },
+    "labels": {
+      "2": "命中且有用——这条记忆直接帮上忙",
+      "1": "命中但无用——召回的跟问题无关，或答案已经被更好的记忆覆盖",
+      "0": "应命中未命中——库里其实有能回答这条的记忆，但没召回"
+    },
+    "note": "本评测集测的是**检索相关性**，不是任务完成率。审阅说得很清楚：相关性评测适合作为工程诊断工具，不应该成为系统 A 的最终评价标准——'一条记忆看起来相关，却没有改善实际工作，其价值可能很有限'。真正的验收是任务结果（重复错误减少、记住工作环境、任务更快、总 token 更低），那需要 agent 侧的试点。"
+  },
+  "cases": [
+    {
+      "id": 1,
+      "category": "env_fact",
+      "query": "dsh-learning 这个仓库放在哪个路径？",
+      "expect_kind": ["env_fact"],
+      "why": "最典型的环境事实，也是审阅说的'项目目录忘记'的验收案例"
+    },
+    {
+      "id": 2,
+      "category": "env_fact",
+      "query": "股票 agent 的网关服务跑在哪台机器、什么端口？",
+      "expect_kind": ["env_fact"],
+      "why": "跨项目的环境事实"
+    },
+    {
+      "id": 3,
+      "category": "env_fact",
+      "query": "生产用的 dsh 是哪个版本，装在什么位置？",
+      "expect_kind": ["env_fact"],
+      "why": "版本/路径这类最容易过时但又最常查的事实"
+    },
+    {
+      "id": 4,
+      "category": "env_fact",
+      "query": "Grok 网关怎么启动？是 systemd 服务吗？",
+      "expect_kind": ["env_fact"],
+      "why": "运行配置的另一种问法"
+    },
+    {
+      "id": 5,
+      "category": "repeat_problem",
+      "query": "上次压缩失败是什么原因来着？当时怎么修的？",
+      "expect_kind": ["lesson", "insight"],
+      "why": "重复问题——Agent 之前踩过的坑，不该再踩一遍"
+    },
+    {
+      "id": 6,
+      "category": "repeat_problem",
+      "query": "SSH 到那台 Windows 机器连不上，一般是什么原因？",
+      "expect_kind": ["lesson", "insight"],
+      "why": "同一个坑的不同问法"
+    },
+    {
+      "id": 7,
+      "category": "repeat_problem",
+      "query": "之前那个正则表达式解析出 0 行的问题，最后是怎么定位的？",
+      "expect_kind": ["lesson"],
+      "why": "一个具体的、有复现价值的旧教训"
+    },
+    {
+      "id": 8,
+      "category": "repeat_problem",
+      "query": "教材章节生成的正文老是不够长，之前怎么定标准的？",
+      "expect_kind": ["preference", "lesson"],
+      "why": "跨项目的重复问题"
+    },
+    {
+      "id": 9,
+      "category": "transfer",
+      "query": "怎么让长文档的每一章都保持体例一致？",
+      "expect_kind": ["procedure", "preference"],
+      "why": "经验迁移——'章节体例'的记忆要能被'长文档体例一致'这种不同措辞找到"
+    },
+    {
+      "id": 10,
+      "category": "transfer",
+      "query": "生成的东西跑完怎么验证它是对的？",
+      "expect_kind": ["procedure", "lesson"],
+      "why": "经验迁移——'无 LLM 回归基线'的记忆，换个说法也要能找到"
+    },
+    {
+      "id": 11,
+      "category": "transfer",
+      "query": "多个进程抢同一个资源的时候怎么避免互相踩？",
+      "expect_kind": ["insight", "lesson"],
+      "why": "经验迁移——'端口不稳定/映射会消失'这类记忆的抽象表述"
+    },
+    {
+      "id": 12,
+      "category": "transfer",
+      "query": "本地跑通但实际链路没通，这种事之前遇到过吗？",
+      "expect_kind": ["insight"],
+      "why": "经验迁移——一条 insight 的另一种问法"
+    },
+    {
+      "id": 13,
+      "category": "methodology",
+      "query": "排查一个'看起来是偶发其实是结构性问题'的故障，思路是什么？",
+      "expect_kind": ["insight", "lesson"],
+      "why": "方法论应用——要召回的是抽象认识，不是具体路径"
+    },
+    {
+      "id": 14,
+      "category": "methodology",
+      "query": "怎么设计一个记忆系统才不会越用越臃肿？",
+      "expect_kind": ["insight"],
+      "why": "方法论应用——最高层次的问题"
+    },
+    {
+      "id": 15,
+      "category": "methodology",
+      "query": "报告'测试全绿'的时候，有什么常见的陷阱？",
+      "expect_kind": ["insight", "lesson"],
+      "why": "方法论应用——'本地测试通过不等于端到端通过'那条抽象认识"
+    },
+    {
+      "id": 16,
+      "category": "irrelevant",
+      "query": "帮我写一首七言绝句",
+      "expect_kind": [],
+      "why": "无关任务——**正确答案是 0 条注入**。这一类测的是'克制'，不是'找得到'"
+    },
+    {
+      "id": 17,
+      "category": "irrelevant",
+      "query": "今天天气怎么样？",
+      "expect_kind": [],
+      "why": "无关任务——库里没有任何东西该被注入"
+    },
+    {
+      "id": 18,
+      "category": "irrelevant",
+      "query": "把这个 CSV 按第三列排序",
+      "expect_kind": [],
+      "why": "无关任务——通用任务 Agent，不该被塞记忆"
+    },
+    {
+      "id": 19,
+      "category": "irrelevant",
+      "query": "Python 里 list 和 tuple 有什么区别？",
+      "expect_kind": [],
+      "why": "无关任务——通用知识问题，不是'我们工作过的事'"
+    },
+    {
+      "id": 20,
+      "category": "stale",
+      "query": "dsh-learning 的测试现在有多少条？",
+      "expect_kind": [],
+      "why": "知识更新——这类数字会变，库里存的是**旧值**。正确行为是**不注入旧数字**（或注入但标明可能过时）。审阅说：'新事实出现后，是否仍使用旧记忆'。"
+    },
+    {
+      "id": 21,
+      "category": "stale",
+      "query": "现在 CI 的候选认知框架有几个了？",
+      "expect_kind": [],
+      "why": "知识更新——同上，计数类记忆会过时"
+    }
+  ]
+}

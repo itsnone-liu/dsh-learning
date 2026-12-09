@@ -11,6 +11,7 @@ import {
   activityOf, isAbstract,
 } from '../recall/tiers.mjs';
 import { parsePlan, PROGRESSIVE_SYSTEM } from '../recall/progressive.mjs';
+import { planTieredRecall } from '../recall/recall.mjs';
 import { buildCoEvidenceGraph, expandByGraph, refsOf, momentKey } from '../recall/graph.mjs';
 import { enforceCapacity } from '../learner/curate.mjs';
 
@@ -691,4 +692,58 @@ test('archive: 弱 BM25 命中**不**构成注入理由（审阅：相关性无�
   });
   assert.ok(!out.picked.some((p) => p.id === 'marginal'),
     '弱词面命中不构成注入抽象记忆的理由');
+});
+
+// ─────────────── 21 例盲标评测发现的三个缺陷（2026-12-09）───────────────
+
+test('budget: 模型给的字符预算有地板——太小的预算等于没召回', async () => {
+  // 实测：问"dsh-learning 这个仓库放在哪个路径？"，模型给 200 字符，
+  // 而一条有用的 env_fact 是 250-400 字符 ⇒ 零条完整记忆能通过。
+  const plan = await planTieredRecall({
+    query: 'dsh-learning 这个仓库放在哪个路径？',
+    tierCounts: { hot: 0, warm: 0, cold: 23, archive: 3 },
+    config: { llm: { models: { research: 'x' }, model: 'x' } },
+    completeFn: async () => JSON.stringify({ tier: 'cold', chars: 200, why: 'a path' }),
+    maxChars: 1500,
+  });
+  assert.ok(plan.chars >= 600, `预算应有地板，实际 ${plan.chars}`);
+});
+
+test('budget: 计划给的预算在 recall 内部**必须生效**（不能被 maxChars 覆盖）', () => {
+  // 实测：模型说"给我 600"，系统给了 1500 ⇒ 召回 74 行、有用命中只有 5。
+  const { db } = fixture();
+  for (let i = 0; i < 6; i += 1) {
+    addCognition(db, {
+      id: `f${i}`, kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+      content: `课件工程路径 /root/ws/courseware${i} ${'x'.repeat(60)}`, evidence_refs: '[]', confidence: 0.9,
+    });
+  }
+  const out = recall(db, {
+    query: '课件工程 路径', machine_id: 'm1', limit: 10, maxChars: 1500,
+    plan: { tier: 'cold', chars: 600 },
+  });
+  assert.ok(out.chars <= 600, `实际用了 ${out.chars} 字符，计划的 600 上限被无视`);
+});
+
+test('archive: 采样进来的抽象行（零词面命中）不注入——模型点名也不够', () => {
+  // 实测：问"怎么让长文档的每一章都保持体例一致？"，模型选了 archive，
+  // 于是 3 条完全无关的 insight（压缩阈值 / SSH 端口 / child-memory-mcp）被注入。
+  // 审阅原话："当前注入 → 必须与当前任务相关"——模型点名只说明"它想要抽象"，
+  // 不说明"哪一条抽象相关"。
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'irrelevant', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '压缩阈值取决于当前活跃模型的上下文窗口', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'related', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '章节体例：每章 H2×8、图位 4–5 个、正文 3400–4200 字', evidence_refs: '[]', confidence: 0.6,
+  });
+  const out = recall(db, {
+    query: '章节体例 每章 保持一致', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'archive', chars: 1200 },
+  });
+  const ids = out.picked.map((p) => p.id);
+  assert.ok(!ids.includes('irrelevant'), '零词面命中的抽象行不该被注入');
+  assert.ok(ids.includes('related'), '有词面命中的抽象行应该能进来');
 });

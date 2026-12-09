@@ -10,3 +10,6 @@ run.lock
 node_modules/
 .env
 .DS_Store
+# 评测的临时产物（每次跑都变）
+docs/recall-eval-last.json
+.context-budget/

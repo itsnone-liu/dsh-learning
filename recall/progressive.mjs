@@ -66,10 +66,15 @@ export const PROGRESSIVE_SYSTEM = [
   '   question deserves a small number. A broad design question deserves more.',
   '   Be honest — a bigger number buys more context, but it is not free.',
   '',
+  '   IMPORTANT: a single useful memory is typically 250-400 characters, so a',
+  '   budget below ~500 usually means **zero complete memories** get through.',
+  '   If you want one fact, ask for at least 600. Ask for 1200+ only when the',
+  '   request genuinely needs several memories.',
+  '',
   'OUTPUT — one JSON object, nothing else:',
   '{"tier":"warm","chars":600,"why":"one clause"}',
   `tier must be one of: ${TIERS.join(' | ')}`,
-].join('\n');
+].join("\n");
 
 /**
  * Ask the model which tier this request needs.
@@ -95,6 +100,17 @@ export async function planRecall(opts) {
     defaultTier = 'warm',
     maxChars = 4000,
     minChars = 100,
+    /**
+     * 2026-12-09（评测发现的）：模型给的预算常常**小到装不下一条记忆**。
+     *
+     * 实测：问"dsh-learning 这个仓库放在哪个路径？"时模型给 200 字符，
+     * 而一条有用的 env_fact 是 250-400 字符 ⇒ **零条完整记忆**能通过。
+     * 在 21 例盲标评测上，A1 的精度因此只有 0.11，**低于普通 BM25 基线的 0.23**。
+     *
+     * ⇒ 预算有**地板**：装不下至少一条记忆的预算，等于没召回。
+     * 地板默认 600（一条中等长度记忆 + 余量），且**不低于**调用方给的 minChars。
+     */
+    floorChars = 600,
   } = opts;
 
   const fallback = { tier: defaultTier, chars: defaultChars, why: 'provider unavailable', source: 'fallback' };
@@ -120,7 +136,11 @@ export async function planRecall(opts) {
     // by the parser's absolute bounds. A model asking for 4000 chars must not
     // be able to overrule a configured 1000-char injection limit — the model
     // chooses the *tier* and the *shape*, the operator sets the ceiling.
-    const chars = Math.min(maxChars, Math.max(minChars, parsed.chars));
+    //
+    // AND there is a **floor**: a budget too small to hold one memory is
+    // equivalent to no recall at all (see floorChars above).
+    const floor = Math.max(minChars, floorChars);
+    const chars = Math.min(maxChars, Math.max(floor, parsed.chars));
     return { ...parsed, chars, source: 'model' };
   } catch (err) {
     return { ...fallback, error: String(err?.message ?? err).slice(0, 160) };
