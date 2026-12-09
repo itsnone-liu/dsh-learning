@@ -308,3 +308,114 @@ test('dense sessions still get their own unit even with grouping on', () => {
   assert.equal(dense.length, 1);
   assert.equal(dense[0].sessions[0].session_id, 'dense1');
 });
+
+// ── 学习调度公平性（方案 §5-1，2026-12-09）───────────────────────
+//
+// 实测背景：MINGT 试点时库里积压 3737 条另一台机器的未观察 episode，
+// 观察器按时间取最老的 ⇒ 一轮学习预算全被那台老 backlog 吃掉，
+// 本机新产生的经历一条都没轮到。
+
+import { listPendingSessionsPerMachine } from '../store/db.mjs';
+import { allocateFairUnits } from '../learner/observe-session.mjs';
+
+const T = Date.now();
+const DAY_MS = 86_400_000;
+
+/** 造 n 个会话，每个 1-3 个 episode，指定机器与结束时间。 */
+function seedMachine(db, machine, n, { startAt, stepMs = 3_600_000 } = {}) {
+  for (let i = 0; i < n; i += 1) {
+    const sid = `${machine}-s${i}`;
+    const at = startAt + i * stepMs;
+    upsertEpisode(db, {
+      episode_id: `${sid}-e0`, session_id: sid, project: 'p', machine_id: machine,
+      started_at: at, ended_at: at + 1000, outcome: 'ok',
+      objective: 'objective', result: 'result',
+      attempts: '[]',                 // 必须 JSON 字符串，数组绑不进 SQLite
+      evidence_refs: '[]', raw_bytes: 10,
+    });
+  }
+}
+
+test('fairness: 单机积压不会挤掉另一台机器的新经历', () => {
+  const db = store();
+  // 老机器：大量很久以前的积压
+  seedMachine(db, 'BIG', 200, { startAt: T - 90 * DAY_MS });
+  // 新机器：只有几条，但都是最近的
+  seedMachine(db, 'NEW', 3, { startAt: T - 2 * 3600000 });
+
+  const rows = listPendingSessionsPerMachine(db, { perMachine: 4 });
+  const machines = new Set(rows.map((r) => r.machine_id));
+  assert.ok(machines.has('NEW'), '新机器必须有位置');
+  assert.ok(machines.has('BIG'), '老机器也要有位置（不是被排除，是配额）');
+});
+
+test('fairness: perMachine 配额对每台机器分别生效', () => {
+  const db = store();
+  seedMachine(db, 'A', 20, { startAt: T - 90 * DAY_MS });
+  seedMachine(db, 'B', 20, { startAt: T - 80 * DAY_MS });
+
+  const rows = listPendingSessionsPerMachine(db, { perMachine: 3 });
+  const countA = rows.filter((r) => r.machine_id === 'A').length;
+  const countB = rows.filter((r) => r.machine_id === 'B').length;
+  assert.equal(countA, 3);
+  assert.equal(countB, 3);
+  assert.equal(rows.length, 6);
+});
+
+test('fairness: oldest 模式按各机最老的取（历史回填用）', () => {
+  const db = store();
+  seedMachine(db, 'A', 5, { startAt: T - 50 * DAY_MS });
+  const rows = listPendingSessionsPerMachine(db, { perMachine: 2, order: 'oldest' });
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].last_at <= rows[1].last_at, 'oldest 应该升序');
+});
+
+test('fairness: 单机时 buildUnits 行为不变（仍取前 limit 个）', () => {
+  const db = store();
+  // tiny_group 每 10 个 thin 会话才拼一个单元，所以要够多才能凑出 4 个单元
+  seedMachine(db, 'SOLO', 80, { startAt: T - 5 * DAY_MS, stepMs: 1000 });
+  const units = buildUnits(db, { limit: 4, order: 'recent', minEpisodes: 1 });
+  assert.equal(units.length, 4);
+  for (const u of units) assert.equal(u.sessions[0].machine_id, 'SOLO');
+});
+
+test('fairness: 两台机器时 buildUnits 输出按机器轮转，不偏向任一', () => {
+  const db = store();
+  seedMachine(db, 'BIG', 60, { startAt: T - 30 * DAY_MS, stepMs: 1000 });
+  seedMachine(db, 'NEW', 6, { startAt: T - 3600000, stepMs: 1000 });
+
+  const units = buildUnits(db, { limit: 6, order: 'recent', minEpisodes: 1 });
+  const machines = units.map((u) => u.sessions[0].machine_id);
+  const newCount = machines.filter((m) => m === 'NEW').length;
+  assert.ok(newCount >= 1, `新机器至少要有一个位置，实际 ${JSON.stringify(machines)}`);
+});
+
+test('fairness: allocateFairUnits 单机时等价于取前 N', () => {
+  const units = Array.from({ length: 5 }, (_, i) => ({
+    kind: 'session', sessions: [{ machine_id: 'M', session_id: `s${i}` }],
+  }));
+  const out = allocateFairUnits(units, 3);
+  assert.deepEqual(out.map((u) => u.sessions[0].session_id), ['s0', 's1', 's2']);
+});
+
+test('fairness: allocateFairUnits 多机时轮转交错', () => {
+  const mk = (m, i) => ({ kind: 'session', sessions: [{ machine_id: m, session_id: `${m}${i}` }] });
+  const units = [mk('A', 0), mk('A', 1), mk('A', 2), mk('B', 0), mk('B', 1)];
+  const out = allocateFairUnits(units, 4).map((u) => u.sessions[0].session_id);
+  assert.deepEqual(out, ['A0', 'B0', 'A1', 'B1']);
+});
+
+test('fairness: fairShare=false 时退回旧行为（不按机器取样）', () => {
+  const db = store();
+  seedMachine(db, 'BIG', 40, { startAt: T - 20 * DAY_MS, stepMs: 1000 });
+  seedMachine(db, 'NEW', 2, { startAt: T - 7200000 });
+  const fair = buildUnits(db, { limit: 4, fairShare: true });
+  const legacy = buildUnits(db, { limit: 4, fairShare: false });
+  // 两者都要产出上限内的单元；差别在于 fair 保证每台机器都有位置
+  assert.ok(fair.length >= 1 && fair.length <= 4, `fair 单元数 ${fair.length}`);
+  assert.ok(legacy.length >= 1 && legacy.length <= 4, `legacy 单元数 ${legacy.length}`);
+  const fairMachines = new Set(fair.flatMap((u) => u.sessions.map((s) => s.machine_id)));
+  assert.ok(fairMachines.has('NEW'), `fair 必须轮到 NEW，实际 ${[...fairMachines]}`);
+  // 旧行为不保证 NEW 被轮到；新行为必须保证。这里只断言两者都能产出。
+  assert.ok(fair.every((u) => u.sessions.length > 0));
+});

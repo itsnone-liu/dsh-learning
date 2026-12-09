@@ -815,6 +815,55 @@ export function refreshWeights(db, cognitionIds = null) {
  * most recent activity so a nightly run with a small limit still learns today's
  * work first (backfill passes an explicit `order: 'oldest'` instead).
  */
+/**
+ * 按机器**配额**取待学习会话（2026-12-09，方案 §5-1 学习调度公平性）。
+ *
+ * ## 为什么需要它
+ *
+ * 旧实现 `listPendingSessions` 没有任何机器维度，只按 `ended_at` 排序取前 N。
+ * 实测后果（MINGT 试点）：库里积压着 3737 条另一台机器的未观察 episode，
+ * 观察器按时间取最老的，**一轮学习预算全被那台老 backlog 吃掉**，
+ * 本机新产生的经历一条都没轮到。
+ *
+ * 多台机器混一个库时，学习预算不能被单机积压长期占据。
+ *
+ * ## 做法
+ *
+ * 每个 machine 各取最近 `perMachine` 条（`order` 可切 oldest 做历史回填），
+ * 再合并。这样「本机最近的工作」永远有位置，而历史积压只在各自配额内推进。
+ */
+export function listPendingSessionsPerMachine(db, {
+  perMachine = 12,
+  order = 'recent',
+  minEpisodes = 1,
+} = {}) {
+  const dir = order === 'oldest' ? 'ASC' : 'DESC';
+  // SQLite 3.25+ 窗口函数：按 machine 分区编号，只留每台机的前 perMachine 条。
+  return db.prepare(
+    `SELECT session_id, project, machine_id, episodes, unobserved,
+            first_at, last_at, learned_until
+       FROM (
+         SELECT e.session_id, e.project, e.machine_id,
+                COUNT(*)                        AS episodes,
+                SUM(CASE WHEN e.observed_at IS NULL THEN 1 ELSE 0 END) AS unobserved,
+                MIN(e.started_at)               AS first_at,
+                MAX(e.ended_at)                 AS last_at,
+                MAX(sl.learned_until)           AS learned_until,
+                ROW_NUMBER() OVER (
+                  PARTITION BY e.machine_id
+                  ORDER BY MAX(e.ended_at) ${dir}
+                ) AS rn
+           FROM episode e
+           LEFT JOIN sessions_learned sl ON sl.session_id = e.session_id
+          WHERE COALESCE(sl.learned_until, 0) < COALESCE(e.ended_at, e.started_at)
+          GROUP BY e.session_id, e.project, e.machine_id
+         HAVING COUNT(*) >= ?
+       )
+      WHERE rn <= ?
+      ORDER BY last_at ${dir}`,
+  ).all(minEpisodes, perMachine);
+}
+
 export function listPendingSessions(db, { limit = 8, order = 'recent', minEpisodes = 1 } = {}) {
   const dir = order === 'oldest' ? 'ASC' : 'DESC';
   return db.prepare(

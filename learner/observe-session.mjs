@@ -18,7 +18,7 @@ import { planSessionUnit, renderSessionHeader, groupNotes } from './sessionize.m
 import { parseObserver } from './parse.mjs';
 import { applyCandidate } from './curate.mjs';
 import {
-  listPendingSessions, sessionEpisodes, sessionEpisodesAfter, markSessionLearned,
+  listPendingSessions, listPendingSessionsPerMachine, sessionEpisodes, sessionEpisodesAfter, markSessionLearned,
   markEpisodeObserved, recordStage, searchCognition,
 } from '../store/db.mjs';
 
@@ -139,8 +139,43 @@ export async function digestSession(session, episodes, cfg, completeFn, counters
  * one alone is guaranteed NONE. Grouping keeps the cost proportional to material
  * instead of to session count (386 units -> ~40).
  */
-export function buildUnits(db, { limit, order, minEpisodes = 1, groupTiny = true, tinySize = 10, denseThreshold = 3 } = {}) {
-  const pending = listPendingSessions(db, { limit: Math.max(limit * 8, 60), order, minEpisodes });
+/**
+ * 按机器轮转分配单元（方案 §5-1 学习调度公平性）。
+ *
+ * 上游已按机器配额取样，但取样后单元数仍可能被某一台机器占满
+ * （它可能有更多"密集会话"）。这里做第二层保证：**轮流从每台机器取一个**。
+ *
+ * 单机时行为与旧实现完全一致（只是取前 limit 个）。
+ */
+export function allocateFairUnits(units, limit) {
+  const byMachine = new Map();
+  for (const unit of units) {
+    const machine = unit.sessions?.[0]?.machine_id ?? '(unknown)';
+    if (!byMachine.has(machine)) byMachine.set(machine, []);
+    byMachine.get(machine).push(unit);
+  }
+  if (byMachine.size <= 1) return units.slice(0, limit);
+  const out = [];
+  for (let i = 0; out.length < limit; i += 1) {
+    let progressed = false;
+    for (const bucket of byMachine.values()) {
+      if (out.length >= limit) break;
+      if (i < bucket.length) { out.push(bucket[i]); progressed = true; }
+    }
+    if (!progressed) break;
+  }
+  return out;
+}
+
+export function buildUnits(db, {
+  limit, order, minEpisodes = 1, groupTiny = true,
+  tinySize = 10, denseThreshold = 3, fairShare = true,
+} = {}) {
+  // fairShare：每台机器各取自己配额内的会话，避免单机积压吃光预算
+  // （实测：MINGT 试点时 3737 条外来 backlog 让本机新经历一条都没轮到）。
+  const pending = fairShare
+    ? listPendingSessionsPerMachine(db, { perMachine: Math.max(limit * 8, 40), order, minEpisodes })
+    : listPendingSessions(db, { limit: Math.max(limit * 8, 60), order, minEpisodes });
   const units = [];
   const tiny = [];
   for (const session of pending) {
@@ -149,7 +184,7 @@ export function buildUnits(db, { limit, order, minEpisodes = 1, groupTiny = true
   }
   if (!groupTiny || tiny.length === 0) {
     for (const s of tiny) units.push({ kind: 'session', sessions: [s] });
-    return units.slice(0, limit);
+    return allocateFairUnits(units, limit);
   }
   // Group by (machine, project): knowledge from one project must not be mashed into
   // another's, and scope resolution downstream depends on it.
@@ -164,8 +199,9 @@ export function buildUnits(db, { limit, order, minEpisodes = 1, groupTiny = true
       units.push({ kind: 'tiny_group', sessions: group.slice(i, i + tinySize) });
     }
   }
-  // Dense units first (they carry the most information per call), then groups.
-  return units.slice(0, limit);
+  // Dense units first (they carry the most information per call), then groups —
+  // 但最终名额按机器轮转，避免某台机器的密集会话把预算占满。
+  return allocateFairUnits(units, limit);
 }
 
 /**
