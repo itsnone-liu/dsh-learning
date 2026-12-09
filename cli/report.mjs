@@ -10,7 +10,7 @@
  *   node cli/report.mjs [--days 7] [--json]
  */
 import { config } from '../config.mjs';
-import { openStore, stageCounts } from '../store/db.mjs';
+import { openStore, stageCounts, noteCounts } from '../store/db.mjs';
 import { machineId } from '../collector/collect.mjs';
 
 function arg(name, fallback) {
@@ -67,6 +67,9 @@ const report = {
     activeCharBudget: config.activeMaxChars,
   },
   stages: Object.fromEntries(stageCounts(db).map((r) => [r.stage, r.n])),
+  // 认知线索（方案 §5-2）。它们是**研究材料**，不是认知——
+  // 所以单独列，不混进 store.cognition 里（那会让人误以为它们已被验证）。
+  cognitionNotes: Object.fromEntries(noteCounts(db).map((r) => [r.status, r.n])),
   recallShadow: { calls: shadow.n, avgChars: Math.round(shadow.c ?? 0),
     sampleIds: shadowRows.flatMap((r) => { try { return JSON.parse(r.picked).map((p) => p.id); } catch { return []; } }).slice(0, 5) },
   repeatExploration: {

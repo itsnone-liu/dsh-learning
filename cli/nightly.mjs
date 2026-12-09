@@ -10,7 +10,7 @@
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
-import { openStore, ensureEpisodeIndex, backfillLearnState } from '../store/db.mjs';
+import { openStore, ensureEpisodeIndex, backfillLearnState, noteCounts } from '../store/db.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
 import { runResearch, researchSeed } from '../learner/research.mjs';
@@ -175,6 +175,21 @@ const observe = await observeSessions(db, config, { limit: config.sessionUnitsPe
 const research = await runResearch(db, config, { seeds: config.researchSeedsPerRun });
 
 /**
+ * 认知线索（方案 §5-2）：Agent 在正常任务里记下的联想。
+ *
+ * 这里只**观测**它——线索的写入发生在任务中（工具调用），
+ * 它的消费发生在研究循环里（作为一个种子）。
+ *
+ * 单独列出来是因为它不是认知：pending 的线索是**未验证的材料**，
+ * 混进 cognition 的统计会让人误以为它已经被验证过。
+ */
+const notes = {
+  counts: Object.fromEntries(noteCounts(db).map((r) => [r.status, r.n])),
+  // 今晚被研究过的线索数（runResearch 里推进状态的那些）。
+  researched: research.noteSeeds ?? 0,
+};
+
+/**
  * Topic units (docs/07 §12): the only unit that can ever produce cross-project
  * evidence, because it starts from a claim rather than from a session. One group per
  * night keeps it cheap; the researcher still has to find instances in another project
@@ -242,6 +257,7 @@ const summary = {
   observe,
   research,
   topics,
+  notes,
   capacity,
 };
 log(summary);

@@ -19,6 +19,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
 import { encodeText, encodeQuery, tokenizeBigram, jaccard } from '../lib/bigram.mjs';
 import { episodeIdsOf as resolveEpisodeIds } from '../learner/refs.mjs';
 
@@ -266,6 +267,62 @@ CREATE TABLE IF NOT EXISTS collected_file_fail (
   last_failed_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_collected_fail_machine ON collected_file_fail(machine_id);
+
+-- 2026-12-10：认知线索（方案 §5-2「认知线索的记录」）。
+--
+-- ## 它是什么
+--
+-- Agent 在**正常任务中**形成的新联想、观察到的矛盾、或"现有框架解释不足"的
+-- 感觉，随手存下来。它是**研究材料**，不是新的 active 方法论。
+--
+-- ## 为什么单独一张表，而不是塞进 cognition
+--
+-- 1. **它不是认知**。cognition 的每一行都受闸门约束（证据、去重、容量、晋升），
+--    而线索按方案原文"没有价值的线索可以合并、暂缓，不必全部升级为研究任务"
+--    —— 把它塞进 cognition 会让候选池被噪声淹没，也会让"未验证的联想"看起来
+--    像"待验证的认识"。
+-- 2. **它的生命周期不同**：线索有 status（pending / merged / deferred / promoted），
+--    认知有 candidate / active / retired / superseded。
+-- 3. **它有独立的溯源字段**：related_refs（可能相关的已有认知或经历）——
+--    认知的证据字段是"证明它成立"，线索的这个字段是"它可能跟什么有关"，
+--    语义相反，不能混。
+--
+-- ## 字段对应方案原文
+--
+--   关联项目/任务 → project / task_ref
+--   原始问题     → question
+--   简述         → content
+--   可能相关的已有认知或经历 → related_refs
+--   提出时间     → created_at
+--
+-- ## 状态机
+--
+--   pending   —— 新线索，等研究材料
+--   merged    —— 已被某条认知吸收（merged_into 指向那条认知）
+--   deferred  —— 明确暂缓（暂缓不是丢弃；材料没到）
+--   promoted  —— 已升级为研究种子（seeded_at 有值）
+--
+-- ⚠️ status 只有 pending 的线索会被 nightly 的研究循环当作材料读。
+-- 暂缓和已合并的线索不再进入材料——否则每晚会重复读同一批线索。
+CREATE TABLE IF NOT EXISTS cognition_note (
+  id            TEXT PRIMARY KEY,
+  machine_id    TEXT NOT NULL,
+  project       TEXT,
+  task_ref      TEXT,
+  question      TEXT NOT NULL,
+  content       TEXT NOT NULL,
+  related_refs  TEXT NOT NULL DEFAULT '[]',
+  status        TEXT NOT NULL DEFAULT 'pending',
+  merged_into   TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  seeded_at     INTEGER,
+  deferred_at   INTEGER,
+  -- 同一条线索被反复提出的次数（幂等写入走"强化"而不是新建）。
+  count         INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_note_scope ON cognition_note(machine_id, project, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_note_status ON cognition_note(status, created_at DESC);
 `;
 
 export function openStore(dbPath, { readonly = false } = {}) {
@@ -328,6 +385,12 @@ function migrate(db) {
     }
   }
   db.exec("CREATE INDEX IF NOT EXISTS cognition_usage ON cognition(used_count, effective_count)");
+  // 2026-12-10：认知线索表的 count 列（同一联想被反复提出的次数）。
+  // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须显式 ALTER。
+  const noteCols = db.prepare('SELECT name FROM pragma_table_info(?)').all('cognition_note').map((r) => r.name);
+  if (noteCols.length && !noteCols.includes('count')) {
+    db.exec("ALTER TABLE cognition_note ADD COLUMN count INTEGER NOT NULL DEFAULT 1");
+  }
 }
 
 export function getMeta(db, key, fallback = null) {
@@ -1041,4 +1104,190 @@ export function backfillLearnState(db, { force = false } = {}) {
   }
   setMeta(db, 'learn_state_backfilled', '1');
   return n;
+}
+
+// ───────────────────────────── 认知线索（方案 §5-2）─────────────────────────────
+
+/**
+ * 认知线索的状态机。
+ *
+ * `pending`   —— 新线索，等研究材料
+ * `merged`    —— 已被某条认知吸收
+ * `deferred`  —— 明确暂缓（材料没到，不是丢弃）
+ * `promoted`  —— 已升级为研究种子
+ */
+export const NOTE_STATUSES = new Set(['pending', 'merged', 'deferred', 'promoted']);
+
+/** 线索 id：前缀 `note_`，内容哈希（同一问题+同一简述 → 同一 id ⇒ 天然去重）。 */
+export function noteId({ machine_id = '', project = '', question = '', content = '' }) {
+  const h = createHash('sha1')
+    .update(`${machine_id}|${project ?? ''}|${question.replace(/\s+/g, ' ').trim()}|${content.replace(/\s+/g, ' ').trim()}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `note_${h}`;
+}
+
+/**
+ * 写入一条认知线索。
+ *
+ * 幂等：同一 (machine, project, question, content) 再写一次 → **强化**（count+1、
+ * updated_at 刷新），不产生第二行。这很重要，因为 Agent 很可能在同一个问题上
+ * 反复形成同一个联想——那不是两条线索，是一条。
+ *
+ * @returns {{action:'inserted'|'reinforced'|'merged'|'deferred', id:string, count?:number}}
+ */
+export function insertNote(db, rec) {
+  const question = String(rec.question ?? '').replace(/\s+/g, ' ').trim();
+  const content = String(rec.content ?? '').replace(/\s+/g, ' ').trim();
+  if (!question) throw new Error('note 需要 question');
+  if (!content) throw new Error('note 需要 content');
+
+  const status = NOTE_STATUSES.has(rec.status) ? rec.status : 'pending';
+  const id = rec.id ?? noteId({
+    machine_id: rec.machine_id ?? '', project: rec.project ?? '', question, content,
+  });
+  const related = Array.isArray(rec.related_refs) ? rec.related_refs : [];
+  const now = Date.now();
+
+  const existing = db.prepare('SELECT id, status, count, related_refs FROM cognition_note WHERE id = ?').get(id);
+  if (existing) {
+    // 已合并/已升级的线索不再被重复写回到 pending——
+    // 那会把"已经处理过的材料"重新塞回研究队列。
+    if (existing.status === 'merged' || existing.status === 'promoted') {
+      return { action: existing.status, id };
+    }
+    // 相关引用取**并集**，不是覆盖：第二次提到同一个联想时可能只带了一个新的
+    // 相关 id，覆盖会把之前那条关联抹掉（关联是线索最有价值的部分）。
+    let prevRefs = [];
+    try { prevRefs = JSON.parse(existing.related_refs ?? '[]'); } catch { prevRefs = []; }
+    const merged = [...new Set([...prevRefs, ...related])];
+    if (existing.status === 'deferred' && status === 'pending') {
+      // 暂缓的线索被重新提出 ⇒ 复活（材料可能又出现了）。
+      db.prepare(
+        `UPDATE cognition_note SET status = 'pending', updated_at = ?, count = count + 1,
+           related_refs = ? WHERE id = ?`,
+      ).run(now, JSON.stringify(merged), id);
+      return { action: 'inserted', id, count: (existing.count ?? 1) + 1 };
+    }
+    db.prepare(
+      `UPDATE cognition_note SET updated_at = ?, count = count + 1, related_refs = ? WHERE id = ?`,
+    ).run(now, JSON.stringify(merged), id);
+    return { action: 'reinforced', id, count: (existing.count ?? 1) + 1 };
+  }
+
+  db.prepare(
+    `INSERT INTO cognition_note(id, machine_id, project, task_ref, question, content,
+       related_refs, status, merged_into, created_at, updated_at, seeded_at, deferred_at, count)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+  ).run(
+    id,
+    rec.machine_id ?? '',
+    rec.project ?? null,
+    rec.task_ref ?? null,
+    question,
+    content,
+    JSON.stringify(related),
+    status,
+    rec.merged_into ?? null,
+    now, now,
+    status === 'promoted' ? now : null,
+    status === 'deferred' ? now : null,
+  );
+  return { action: 'inserted', id, count: 1 };
+}
+
+/** 取一条线索（related_refs 已解析成数组）。 */
+export function getNote(db, id) {
+  const row = db.prepare('SELECT * FROM cognition_note WHERE id = ?').get(String(id ?? ''));
+  if (!row) return null;
+  let refs = [];
+  try { refs = JSON.parse(row.related_refs ?? '[]'); } catch { refs = []; }
+  return { ...row, related_refs: refs };
+}
+
+/**
+ * 列线索。
+ *
+ * 默认只给 `pending`——**已合并/已升级/已暂缓的线索不是研究材料**，
+ * 每晚重复读它们就是把同一批东西再想一遍。
+ *
+ * 作用域过滤沿用 cognition 的规则：user 级线索（machine_id 为空）全局可见，
+ * machine 级只在本机可见，project 级要求同机同项目。
+ *
+ * `machines` 是**多机**形态：夜间学习一次会覆盖多台机器的 episode，
+ * 此时按 machine_id 逐个过滤会让线索一条都看不见（machine_id=null 时
+ * 所有 machine 级线索都不可见）。传 `machines: [...]` 表示
+ * "这几台机器的线索都算数"，`null` 表示不按机器过滤。
+ */
+export function listNotes(db, {
+  limit = 20, statuses = ['pending'], machine_id = null, project = null, machines = null,
+} = {}) {
+  const st = (statuses ?? []).filter((s) => NOTE_STATUSES.has(s));
+  if (st.length === 0) return [];
+  const rows = db.prepare(
+    `SELECT * FROM cognition_note
+      WHERE status IN (${st.map(() => '?').join(',')})
+      ORDER BY created_at DESC LIMIT ?`,
+  ).all(...st, limit * 4);
+  const visible = rows.filter((r) => {
+    if (machines) {
+      // user 级（machine_id 为空）全局可见；machine 级要在列表里。
+      if (!r.machine_id) return true;
+      if (!machines.includes(r.machine_id)) return false;
+      // project 级还要同项目——但夜间是多项目的，只在明确给了 project 时才卡。
+      return !project || r.project === null || r.project === '*' || r.project === project;
+    }
+    return noteScopeVisible(r, { machine_id, project });
+  });
+  return visible.slice(0, limit).map((r) => {
+    let refs = [];
+    try { refs = JSON.parse(r.related_refs ?? '[]'); } catch { refs = []; }
+    return { ...r, related_refs: refs };
+  });
+}
+
+/** 线索的作用域可见性（与 cognition 的 scopeVisible 同构）。 */
+export function noteScopeVisible(row, { machine_id = null, project = null } = {}) {
+  // machine_id 为空 = user 级（全局可见）。
+  if (!row.machine_id) return true;
+  if (row.machine_id !== machine_id) return false;
+  if (row.project === null || row.project === '*') return true;
+  return row.project === project;
+}
+
+/**
+ * 改线索状态。
+ *
+ * 只允许**向前**的状态迁移（pending → merged/deferred/promoted），
+ * 以及 deferred → pending 的复活。merged → pending 是**不允许**的：
+ * 已经吸收进一条认知的线索如果被复活，会重新进入研究队列，造成循环。
+ */
+export function updateNoteStatus(db, id, status, { merged_into = null } = {}) {
+  if (!NOTE_STATUSES.has(status)) throw new Error(`未知 note status: ${status}`);
+  const row = db.prepare('SELECT * FROM cognition_note WHERE id = ?').get(String(id ?? ''));
+  if (!row) return { action: 'not_found', id };
+  if (row.status === 'merged' && status !== 'merged') {
+    return { action: 'refused', id, reason: 'merged_is_final' };
+  }
+  if (row.status === 'promoted' && status === 'pending') {
+    return { action: 'refused', id, reason: 'promoted_is_final' };
+  }
+  const now = Date.now();
+  db.prepare(
+    `UPDATE cognition_note SET status = ?, merged_into = ?, updated_at = ?,
+       deferred_at = ?, seeded_at = ? WHERE id = ?`,
+  ).run(
+    status,
+    status === 'merged' ? (merged_into ?? row.merged_into ?? null) : null,
+    now,
+    status === 'deferred' ? now : null,
+    status === 'promoted' ? now : null,
+    id,
+  );
+  return { action: 'updated', id, status };
+}
+
+/** 线索计数（按状态），供 report / nightly 观测。 */
+export function noteCounts(db) {
+  return db.prepare('SELECT status, COUNT(*) AS n FROM cognition_note GROUP BY status').all();
 }

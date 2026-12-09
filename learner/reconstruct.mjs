@@ -38,7 +38,9 @@ const MAX_EXPERIENCES = 12;
 const MAX_COGNITIONS = 24;
 const MAX_COMPARE = 12;
 const MAX_TROUBLES = 12;
+const MAX_LEADS = 12;
 import { randomUUID } from 'node:crypto';
+import { listNotes } from '../store/db.mjs';
 
 /**
  * 程序提供的**事实**：张力、未消解张力、认知内容、主题聚集。
@@ -136,6 +138,19 @@ export function gatherFacts(db, { experiences = null, troubles = null } = {}) {
     cognitions: cognitions.slice(0, MAX_COGNITIONS),
     experiences: (experiences ?? []).slice(0, MAX_EXPERIENCES),
     troubles: (troubles ?? troubleRows).slice(0, MAX_TROUBLES),
+    // 2026-12-10（方案 §5-2）：**认知线索是重构最直接的原料**。
+    //
+    // 线索就是"我在正常工作里形成的联想/矛盾感/框架解释不足"——它说的正是
+    // "现有认知体系解释不了这件事"。而 troubles（失败 episode）只是失败，
+    // 不一定是**认知**上的瓶颈；线索是。
+    //
+    // 只给 pending：已合并/已升级/已暂缓的线索不是新材料。
+    leads: listNotes(db, { limit: MAX_LEADS, statuses: ['pending'] }).map((n) => ({
+      id: n.id,
+      question: n.question,
+      thought: String(n.content ?? '').slice(0, 300),
+      may_relate_to: (n.related_refs ?? []).slice(0, 5),
+    })),
   };
 }
 
@@ -171,6 +186,9 @@ export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大
 ## 体系性难题（长期未解决的矛盾与瓶颈）
 {troubles}
 
+## 认知线索（这个 Agent 在**正常工作**中记下的联想、矛盾感、"现有框架解释不足"）
+{leads}
+
 ## 值得比较的认知对（程序按结构关系筛出的候选，**是否真矛盾由你判断**）
 {compare}
 
@@ -191,6 +209,10 @@ export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大
 
 **"值得比较的认知对"只是程序按结构关系筛出的候选**——它们**不保证**彼此矛盾。
 是否存在真正的矛盾，由你判断。
+
+**认知线索同样只是线索。** 它记录的是"这个 Agent 在正常工作里想到过什么"，
+可能是真洞察，也可能只是当时的错觉。它值得看，是因为它**指向了某个问题**，
+不是因为它已经成立。把线索当成结论来重构，是最常见的误用。
 
 **张力只是其中一种信号，不是主要入口。** 真正要面对的是
 **现实问题与现有认知体系之间的矛盾**。
@@ -230,6 +252,7 @@ export function buildPrompt(facts) {
     .replace('{experiences}', fmt(facts.experiences))
     .replace('{cognitions}', fmt(facts.cognitions))
     .replace('{troubles}', fmt(facts.troubles))
+    .replace('{leads}', fmt(facts.leads))
     .replace('{compare}', fmt(facts.compare));
 }
 

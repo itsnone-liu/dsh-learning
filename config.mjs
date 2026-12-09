@@ -147,6 +147,11 @@ export const config = {
   // dominant one. Without it the store is 90% one project and cross-project
   // evidence (the only way `methodology` can ever be earned) never accumulates.
   researchForeignSeeds: int('DSH_LEARNING_RESEARCH_FOREIGN', 1),
+  // 2026-12-10：认知线索作为研究种子的预算（方案 §5-2）。
+  //
+  // 很小（默认 1 个/晚）：线索是**未经验证**的材料，让它占满研究预算
+  // 就等于让噪声挤掉从真实失败里长出来的种子。
+  researchNoteSeeds: int('DSH_LEARNING_RESEARCH_NOTE_SEEDS', 1),
   // Topic units cost one mapper call + a couple of research calls; one per night is
   // enough to keep cross-project evidence accumulating without dominating the budget.
   topicResearchPerRun: int('DSH_LEARNING_TOPICS_PER_RUN', 1),

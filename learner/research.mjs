@@ -17,7 +17,7 @@ import { applyCandidate } from './curate.mjs';
 import { renderEpisodeCompact } from './sessionize.mjs';
 import {
   searchEpisodes, searchCognition, recordTrail, getCognitionById,
-  recordStage, ensureEpisodeIndex,
+  recordStage, ensureEpisodeIndex, listNotes, updateNoteStatus,
 } from '../store/db.mjs';
 
 const clip = (s, n) => {
@@ -83,7 +83,7 @@ export function groupFailedByDigest(db, { since = 0 } = {}) {
  */
 export function selectSeeds(db, {
   n = 6, openPercent = 40, windowDays = 30, day = new Date().toISOString().slice(0, 10),
-  respectHistory = true, foreignSeeds = 1,
+  respectHistory = true, foreignSeeds = 1, noteSeeds = 1,
 } = {}) {
   const since = Date.now() - windowDays * 86_400_000;
   const seeds = [];
@@ -184,6 +184,40 @@ export function selectSeeds(db, {
     const seed = { kind: 'open_sample', ref: ep.episode_id, episode: ep, weight: 1 };
     if (push(seed)) open += 1;
   }
+
+  // 4. 认知线索（方案 §5-2）。线索是**研究材料**，所以它天然是一种种子：
+  //    它记的是"这个 Agent 在正常工作里想到了什么"，而研究循环要的正是
+  //    "把这个联想查清楚"。
+  //
+  //    预算很小（默认 1 个/晚）：线索是**未经验证的**材料，让它占满研究预算
+  //    就等于让噪声挤掉从真实失败里长出来的种子。
+  //
+  //    只选 pending，且跳过最近研究过的（同 research_trail 的冷却逻辑）——
+  //    否则同一个线索会被反复研究，每次都 NOTHING。
+  if (noteSeeds > 0) {
+    // 线索的作用域与研究种子的作用域一致：研究种子来自**所有机器**的 episode，
+    // 所以线索也按"库里已知的机器"取，而不是按某台机器。
+    const machines = db.prepare(
+      'SELECT DISTINCT machine_id FROM episode WHERE machine_id IS NOT NULL',
+    ).all().map((r) => r.machine_id);
+    const noteRows = listNotes(db, {
+      limit: noteSeeds * 4, statuses: ['pending'], machines: machines.length ? machines : null,
+    });
+    const studied = respectHistory
+      ? new Set(
+        db.prepare('SELECT DISTINCT seed_ref FROM research_trail WHERE seed_kind = ? AND at >= ?')
+          .all('note', Date.now() - 14 * 86_400_000)
+          .map((r) => r.seed_ref),
+      )
+      : new Set();
+    let taken = 0;
+    for (const note of noteRows) {
+      if (taken >= noteSeeds) break;
+      if (studied.has(note.id)) continue;
+      // 线索没有 episode；它自带 question + content 作为种子正文。
+      if (push({ kind: 'note', ref: note.id, note, weight: 1 }, n + noteSeeds)) taken += 1;
+    }
+  }
   return seeds;
 }
 
@@ -258,6 +292,26 @@ export function makeTools(db, { maxChars = 6000 } = {}) {
       const k = db.prepare('SELECT kind, COUNT(*) AS n FROM cognition GROUP BY kind').all();
       return { hits: 1, text: `cognition ${JSON.stringify(c)} kinds ${JSON.stringify(k)}` };
     },
+    // 2026-12-10（方案 §5-2）：认知线索是**研究材料**，不是认识。
+    //
+    // 它回答的是"我在正常工作里想到过什么"——那些还没被研究成一条认知的
+    // 联想、矛盾感、"现有框架解释不足"的直觉。给研究循环读，是因为这些
+    // 线索**指明了该往哪看**（related_refs 常常直接指向相关经历）。
+    //
+    // 只给 pending：已合并/已升级/已暂缓的不是新材料。
+    'note.list': (args) => {
+      const limit = Math.min(Number(args.limit ?? 8), 20);
+      const rows = listNotes(db, { limit, statuses: ['pending'] });
+      if (!rows.length) {
+        return { hits: 0, text: '(no pending cognitive leads)' };
+      }
+      const text = rows.map((r) => [
+        `[${r.id}] (${r.project ?? '?'}) ${r.question}`,
+        `   thought: ${clip(r.content, 220)}`,
+        r.related_refs?.length ? `   may relate to: ${r.related_refs.slice(0, 5).join(', ')}` : '',
+      ].filter(Boolean).join('\n')).join('\n');
+      return { hits: rows.length, text: budget(text) };
+    },
   };
   return tools;
 }
@@ -268,9 +322,29 @@ function renderSeed(seed) {
   if (seed.text) return seed.text;
   const head = `SEED ${seed.kind} ${seed.ref}`;
   const ep = seed.episode;
+  // 认知线索种子：它没有 episode，正文就是 question + content。
+  //
+  // ⚠️ 这里必须明确告诉模型"这是线索，不是结论"——否则它会拿一条未验证的
+  // 联想当证据，产出一条看起来有根据、其实没有根据的认知。
+  if (seed.note) {
+    const rel = (seed.note.related_refs ?? []).slice(0, 6);
+    return [
+      head,
+      `QUESTION: ${seed.note.question}`,
+      `THOUGHT (an unverified lead, NOT evidence): ${seed.note.content}`,
+      rel.length ? `MAY RELATE TO: ${rel.join(', ')}` : '',
+      '',
+      'This lead was noticed during normal work. Nobody verified it. Treat it as a',
+      'pointer to where to look — search for the real episodes behind it before',
+      'you conclude anything, and conclude NOTHING if the evidence is not there.',
+    ].filter(Boolean).join('\n');
+  }
   if (!ep) return head;
   return `${head}\n${renderEpisodeCompact(ep, { attemptCount: 8, attemptChars: 200 })}`;
 }
+
+// 导出给测试：种子的渲染方式本身是一条契约（"线索必须被标成未验证"）。
+export { renderSeed as renderSeedForTest };
 
 /**
  * Run the research loop over one seed.
@@ -413,7 +487,8 @@ export function applyConclusion(db, seed, conclusion) {
     kind,
     scope: conclusion.scope === 'user' || conclusion.scope === 'machine'
       ? conclusion.scope
-      : (seed.kind === 'topic' ? 'machine' : 'project'),
+      // 线索种子：默认 machine 级（线索是"这个 Agent 想到的"，可以跨项目用）。
+      : (seed.kind === 'topic' || seed.kind === 'note' ? 'machine' : 'project'),
     confidence: Math.max(0, Math.min(1, Number(conclusion.confidence ?? 0.6))),
     content: content.length > maxChars ? `${content.slice(0, maxChars - 1)}…` : content,
     evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.map(String) : [],
@@ -440,10 +515,12 @@ export function applyConclusion(db, seed, conclusion) {
   if (conclusion.counterexample) candidate.counterexample = String(conclusion.counterexample).slice(0, 300);
   const ep = seed.episode;
   const res = applyCandidate(db, candidate, {
-    machine_id: ep?.machine_id ?? seed.machine_id ?? null,
+    machine_id: ep?.machine_id ?? seed.note?.machine_id ?? seed.machine_id ?? null,
     // A topic seed is about a claim, not a project: project-scoped rows would be
     // invisible to the other project that motivated the claim, so the default scope
     // for topics is the machine (which is exactly "this agent, all its projects").
+    // Same for a note seed — the lead was noticed in one project but the thought
+    // may apply to another.
     project: ep?.project ?? conclusion.project ?? null,
     episode_id: ep?.episode_id ?? null,
   });
@@ -463,19 +540,44 @@ export function applyConclusion(db, seed, conclusion) {
 export async function runResearch(db, config, {
   seeds: seedCount = config.researchSeedsPerRun, completeFn = complete, dryRun = false,
   openPercent = config.researchOpenSampleRatio, day = new Date().toISOString().slice(0, 10),
-  respectHistory = true, foreignSeeds = config.researchForeignSeeds, log = () => {},
+  respectHistory = true, foreignSeeds = config.researchForeignSeeds,
+  noteSeeds = config.researchNoteSeeds, log = () => {},
 } = {}) {
   try { ensureEpisodeIndex(db); } catch { /* readonly store: skip */ }
-  const seeds = selectSeeds(db, { n: seedCount, openPercent, day, respectHistory, foreignSeeds });
-  const stats = { seeds: seeds.length, openSamples: 0, calls: 0, toolCalls: 0, conclusions: {}, errors: [], dryRun };
+  const seeds = selectSeeds(db, {
+    n: seedCount, openPercent, day, respectHistory, foreignSeeds, noteSeeds,
+  });
+  const stats = {
+    seeds: seeds.length, openSamples: 0, noteSeeds: 0, calls: 0, toolCalls: 0,
+    conclusions: {}, errors: [], dryRun,
+  };
   for (const seed of seeds) {
     if (seed.kind === 'open_sample') stats.openSamples += 1;
+    if (seed.kind === 'note') stats.noteSeeds += 1;
     if (dryRun) { log({ seed: seed.ref, kind: seed.kind, dryRun: true }); continue; }
     const res = await researchSeed(db, config, seed, { completeFn });
     stats.calls += res.calls;
     stats.toolCalls += res.toolCalls;
     stats.conclusions[res.conclusion] = (stats.conclusions[res.conclusion] ?? 0) + 1;
     if (res.error) stats.errors.push({ seed: res.seed, error: res.error });
+    // 2026-12-10：线索种子的**生命周期**在这里推进。
+    //
+    // 研究完了不等于线索有结论 —— 可能是 NOTHING（材料不足）。
+    // 所以：
+    //   - 研究出了认知（cognition_id 有值）⇒ 线索被吸收 ⇒ merged
+    //   - 研究了但没结论 ⇒ 暂缓（deferred），不是丢弃：材料可能以后才到
+    //
+    // ⚠️ 若不推进状态，同一条线索会被每晚重复研究（选种冷却只挡 14 天），
+    // 而且 pending 的线索会一直堆在材料里越积越多。
+    if (seed.kind === 'note') {
+      try {
+        if (res.cognition_id) {
+          updateNoteStatus(db, seed.ref, 'merged', { merged_into: res.cognition_id });
+        } else {
+          updateNoteStatus(db, seed.ref, 'deferred');
+        }
+      } catch { /* 状态推进失败不影响研究结果 */ }
+    }
     log({ seed: res.seed, kind: res.kind, conclusion: res.conclusion, cognition: res.cognition_id });
   }
   return stats;
