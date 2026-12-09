@@ -200,7 +200,81 @@ cognition_note_list(limit?)
 
 ---
 
-## 八、可观测性
+## 八、MINGT（CI 宿主）上的部署与实测
+
+CI profile（`--profile ci`）在 MINGT（小白马）上跑，**既不挂 evolve 也不挂 a1-recall**，
+但线索机制对它同样适用（CI 是"专业目标 Agent"，它的洞察最需要变成研究材料）。
+
+### 8.1 挂载
+
+`D:\dsh\home\profiles\ci\cordis.patch.yml` 末尾追加：
+
+```yaml
+- insert:
+    - id: cognition-note
+      name: D:\dsh\dsh-feishu\plugins\cognition-note.js
+      config:
+        enabled: true
+        cliPath: D:\dsh\dsh-learning\cli\note.mjs
+        dbPath: D:\dsh\learning\learning.db
+```
+
+### 8.2 部署内容
+
+| 文件 | 去向 |
+|---|---|
+| `store/db.mjs` `learner/research.mjs` `learner/reconstruct.mjs` `learner/prompts.mjs` `cli/nightly.mjs` `cli/report.mjs` `config.mjs` | `D:\dsh\dsh-learning\` |
+| `cli/note.mjs` | `D:\dsh\dsh-learning\cli\note.mjs` |
+| `plugins/cognition-note.js` `plugins/a1-recall.js` | `D:\dsh\dsh-feishu\plugins\` |
+
+**先备份**：`D:\dsh\backup\dsh-learning-pre-note-<ts>`（整个目录）
+与 `D:\dsh\backup\ci-patch-pre-note-<ts>.yml`（profile patch）。
+
+部署后 `dsh --profile ci --dump-config` 确认插件进了合成配置树：
+
+```
+> - id: cognition-note
+>   name: file:///D:/dsh/dsh-feishu/plugins/cognition-note.js
+    config:
+      enabled: true
+      cliPath: D:\dsh\dsh-learning\cli\note.mjs
+      dbPath: D:\dsh\learning\learning.db
+```
+
+### 8.3 实测：模型真的调用了工具
+
+用 `headless` profile（临时 `probe-note`）跑一次：
+
+```
+[cognition-note] plugin loaded (db=D:\dsh\learning\learning.db)
+[cognition-note] registered cognition_note, cognition_note_list
+[llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s)
+[cognition-note] add "probe: note tool reachable" → inserted note_413ad14dfba2
+dsh: reasoning:
+Report result. The tool call succeeded. Here's the exact result:
+{"ok":true,"action":"inserted","id":"note_413ad14dfba2","count":1,"note":null}
+...
+So the cognition_note tool is reachable and callable headlessly.
+=== rc=0 ===
+```
+
+库里的行（`cli/note.mjs list`）：
+
+```json
+{
+  "total": 1,
+  "status": "pending",
+  "id": "note_413ad14dfba2",
+  "question": "probe: note tool reachable",
+  "content": "headless probe verifying the note tool can be called by the model."
+}
+```
+
+**探针产物已全部清理**（库里的 note 删掉、临时 profile 删掉、临时脚本删掉）。
+
+---
+
+## 九、可观测性
 
 | 位置 | 指标 |
 |---|---|
@@ -213,7 +287,7 @@ cognition_note_list(limit?)
 
 ---
 
-## 九、这一轮踩到的坑
+## 十、这一轮踩到的坑
 
 ### 9.1 SQL 模板字符串里的反引号
 
@@ -269,9 +343,61 @@ machine 级线索一条都看不见（`machine_id=null` 时所有 machine 级都
 
 **修法**：写路径改用 `mkdtemp` 临时库。这条是给所有"会写生产库"的测试的通用规矩。
 
+### 9.6 MINGT 上的 headless 探针"卡住"——其实是我的 profile 拷错了
+
+第一次在 MINGT 上验证工具可达性，`headless` 探针**跑了几分钟不出结果**，
+而对照组（空 patch）**秒回**。第一反应是"我的插件把 boot 挂死了"。
+
+**真相**：MINGT 上 `profiles/headless/package.json` 的 `dsh.profile.bundles` 实际是
+`[@deepseek-ai/dsh-base, dsh-evolve]` —— 那是 **feishu profile 的内容**。
+所以我"拷贝 headless profile"拿到的是一个**桥 profile**，
+它启动后就在等飞书消息，永远不结束。挂的不是我的插件。
+
+**教训**：
+1. **"对照组正常 + 实验组卡住"只能说明差异在实验组，不能直接归因到新代码** ——
+   要先确认两组除了变量以外真的只差那一个变量。这里差的是**整个 profile**。
+2. 判据是 `--dump-config`：两个 profile 合成出来的东西应该逐行可比。
+   当时我只看了行数（389 vs 360），没看内容。
+
+**修法**：用 `--dump-config` 逐行 diff 两边的合成配置树，而不是看行数。
+
+### 9.7 `[]` 空 patch 不能直接追加内容
+
+MINGT 的 headless profile 自带的 patch 文件内容是 `[]`（空列表）。
+直接在其后追加 YAML 会得到：
+
+```
+Error: dsh: failed to parse overlay .../cordis.patch.yml:
+YAMLException: end of the stream or a document separator is expected (6:1)
+```
+
+因为 `[]` 已经是一个**完整的流文档**，后面再接内容就成了第二个文档。
+
+**修法**：要么整体替换成真正的列表，要么在列表**内部**追加项。
+（生产 CI profile 的 patch 是 `[]` 之后的真实列表，所以追加是安全的 ——
+但**必须先看文件长什么样**，不能假设。）
+
+### 9.8 ssh 双引号层会吃掉 PowerShell 的 `$_`
+
+从 Linux 通过 ssh 调 MINGT 的 PowerShell 时：
+
+```bash
+ssh mingt "powershell -NoProfile -Command \"... if (\$_ -match ...) { ... } ...\""
+```
+
+`$_` 在 ssh 的双引号层被处理掉，结果取回来的是 `"F"`（一个字符），
+看起来像"文件格式不对"，其实是**取值的那一步就错了**。
+
+**修法**：用 `Select-String -Path ... -Pattern ...` 取**整行**再在本地解析，
+不要在远端用 `$_` 做管道过滤。
+
+**同类问题**：`$s.Line -join "`n"` 里的反引号会被 ssh 层吃掉，
+PowerShell 报 "MissingExpressionAfterToken"。改用
+`[Console]::Out.Write($s.Line -join [Environment]::NewLine)`。
+
 ---
 
-## 十、这一轮**没有**做的（明确记账）
+## 十一、这一轮**没有**做的（明确记账）
 
 | 项 | 状态 |
 |---|---|
@@ -283,7 +409,7 @@ machine 级线索一条都看不见（`machine_id=null` 时所有 machine 级都
 
 ---
 
-## 十一、下一步建议
+## 十二、下一步建议
 
 按交接文档第十一节的顺序，**P1-1 的项目事件**是下一项。
 但在做之前有一个**前置判断**：
@@ -301,7 +427,7 @@ machine 级线索一条都看不见（`machine_id=null` 时所有 machine 级都
 
 ---
 
-## 十二、给下一个接手的人
+## 十三、给下一个接手的人
 
 1. **线索不是认知。** 它进 `cognition_note` 表，不进 `cognition` 表。
    如果你看到有人想把它合并进 `cognition`，先问一句"它的证据闸门谁来判"。
