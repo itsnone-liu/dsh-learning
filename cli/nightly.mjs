@@ -10,7 +10,8 @@
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
-import { openStore, ensureEpisodeIndex, backfillLearnState, noteCounts } from '../store/db.mjs';
+import { openStore, ensureEpisodeIndex, backfillLearnState, noteCounts, getMeta, setMeta } from '../store/db.mjs';
+import { runReflection } from '../learner/reflect.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
 import { runResearch, researchSeed } from '../learner/research.mjs';
@@ -22,6 +23,9 @@ import { memoryHealth } from '../lib/memory-health.mjs';
 import { existsSync } from 'node:fs';
 
 const started = Date.now();
+
+/** 反思间隔用的 meta key（与 cli/reflect.mjs 共用同一份状态）。 */
+const REFLECT_LAST_AT_KEY = 'reflect_last_at';
 
 function log(record) {
   mkdirSync(config.home, { recursive: true });
@@ -190,6 +194,55 @@ const notes = {
 };
 
 /**
+ * 低频反思（方案 §6 / P1-2）。
+ *
+ * **这是"反思"不是"重构"**：反思重新审视已有体系，结果有五种
+ * （sufficient / gap / correction / abstraction / reconstruct），
+ * 其中"现有体系足够有效、不做改变"是一等结果。
+ * 见 `learner/reflect.mjs`。
+ *
+ * ⚠️ **不设目标比例**（用户 2026-12-10 纠正）。十次全不产出是正常的，
+ * 连续几次都产出也是正常的。**只记录，不考核。**
+ *
+ * 间隔由 `meta` 表的 `reflect_last_at` 控制（默认每周一次）。
+ * 失败（provider 故障 / 解析失败）**不推进间隔** —— 下次还会再试。
+ */
+const reflection = { ran: false, skipped: null, outcome: null };
+{
+  const lastAt = Number(getMeta(db, REFLECT_LAST_AT_KEY, '0'));
+  const intervalMs = config.reflectionIntervalDays * 86_400_000;
+  const due = lastAt === 0 || Date.now() >= lastAt + intervalMs;
+  if (!config.reflectionEnabled) {
+    reflection.skipped = 'disabled';
+  } else if (!due) {
+    reflection.skipped = 'not_due';
+    reflection.next_at = lastAt + intervalMs;
+  } else {
+    const stats = await runReflection(db, config);
+    reflection.ran = true;
+    reflection.outcome = stats.outcome;
+    reflection.action = stats.action ?? null;
+    reflection.cognition_id = stats.cognition_id ?? null;
+    reflection.note_id = stats.note_id ?? null;
+    reflection.error = stats.error ?? null;
+    reflection.provider = stats.provider;
+    reflection.degraded = stats.degraded;
+    // 只在**真的完成了一次反思**时推进间隔。
+    // 失败不推进 ⇒ 下次再试；"不需要改变"推进 ⇒ 它是一次完整的反思。
+    const completed = stats.outcome
+      && !['error', 'parse_error', 'provider_blocked', 'skipped'].includes(stats.outcome);
+    if (completed) {
+      setMeta(db, REFLECT_LAST_AT_KEY, Date.now());
+      reflection.next_at = Date.now() + intervalMs;
+    }
+    console.log(
+      `[dsh-learning] reflection outcome=${stats.outcome ?? 'none'} ` +
+      `action=${stats.action ?? 'none'} error=${stats.error ?? 'none'}`,
+    );
+  }
+}
+
+/**
  * Topic units (docs/07 §12): the only unit that can ever produce cross-project
  * evidence, because it starts from a claim rather than from a session. One group per
  * night keeps it cheap; the researcher still has to find instances in another project
@@ -258,6 +311,7 @@ const summary = {
   research,
   topics,
   notes,
+  reflection,
   capacity,
 };
 log(summary);

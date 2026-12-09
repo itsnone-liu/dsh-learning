@@ -152,6 +152,20 @@ export const config = {
   // 很小（默认 1 个/晚）：线索是**未经验证**的材料，让它占满研究预算
   // 就等于让噪声挤掉从真实失败里长出来的种子。
   researchNoteSeeds: int('DSH_LEARNING_RESEARCH_NOTE_SEEDS', 1),
+
+  // ── 低频反思（方案 §6 / P1-2）────────────────────────────────────
+  //
+  // ⚠️ **不设"不需要"的���例**，也不设"产出率"目标（用户 2026-12-10 纠正）。
+  // 十次反思全部不产生新框架是正常的；连续几次都产生有价值认识也是正常的。
+  // 比例是外部强加的优化目标，会反向污染判断。**只记录，不考核。**
+  //
+  // 频率：默认**每周一次**（"仅作为兜底机会"，方案 §6.3）。
+  // 反思是一次全量回顾，材料越全越值得做 —— 所以它天生是低频的。
+  reflectionEnabled: int('DSH_LEARNING_REFLECTION_ENABLED', 1) > 0,
+  reflectionIntervalDays: int('DSH_LEARNING_REFLECTION_INTERVAL_DAYS', 7),
+  // 单次反思的材料上限（不是筛选阈值，是"给模型看多少"的预算）。
+  reflectionMaxEpisodes: int('DSH_LEARNING_REFLECTION_EPISODES', 12),
+  reflectionMaxCognitions: int('DSH_LEARNING_REFLECTION_COGNITIONS', 24),
   // Topic units cost one mapper call + a couple of research calls; one per night is
   // enough to keep cross-project evidence accumulating without dominating the budget.
   topicResearchPerRun: int('DSH_LEARNING_TOPICS_PER_RUN', 1),

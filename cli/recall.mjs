@@ -15,13 +15,17 @@
  *   --machine      the machine id (defaults to this machine)
  *   --limit        max rows (default: config.recallTokens)
  *   --chars        char ceiling (default: config.recallMaxChars)
- *   --no-plan      skip the model tier plan (deterministic tiering only)
+ *   --plan         ask the model which tier to pull (OFF by default, see below)
  *   --json         machine-readable output
  *
- * The model plan is used by default because it is the point of A1: the model
- * decides whether this request needs the abstractions (a design question) or
- * the concrete facts (a debugging question). `--no-plan` is the escape hatch
- * for a provider outage or a budget-conscious caller.
+ * ## 模型层规划默认**关闭**（2026-12-10 用户评审 P1 第 4 条）
+ *
+ * 方案 §3.4 说"初始召回优先采用本地检索"。而规划模型不是免费的：
+ * 一次 ~3s 墙钟 + 一次模型调用，且跟 observe/research 抢同一份配额
+ * （docs/14 §3.8：20 次规划把 nightly 从 132s 拉到 201s）。
+ * 实测（docs/14 §6）分层规划的增量**未稳定超过修正后的 BM25 基线**。
+ *
+ * 需要时用 `--plan` 显式开。`--plan-only` 仍只看计划。
  */
 import { config } from '../config.mjs';
 import { openStore } from '../store/db.mjs';
@@ -42,7 +46,7 @@ const query = process.argv.slice(2).filter((a) => !a.startsWith('--')
   .trim();
 
 if (!query) {
-  console.error('usage: node cli/recall.mjs "查询文本" [--project p] [--machine m] [--json] [--no-plan]');
+  console.error('usage: node cli/recall.mjs "查询文本" [--project p] [--machine m] [--json] [--plan]');
   process.exit(64);
 }
 
@@ -51,8 +55,19 @@ const project = arg('project', null);
 const limit = Number(arg('limit', config.recallTokens));
 const maxChars = Number(arg('chars', config.recallMaxChars));
 const wantJson = process.argv.includes('--json');
-const noPlan = process.argv.includes('--no-plan');
 const planOnly = process.argv.includes('--plan-only');
+// 2026-12-10（用户评审 P1 第 4 条）：**默认不做模型层规划**。
+//
+// 方案 §3.4："初始召回优先采用本地检索。主动召回时，主 Agent 已经表达
+// 查询意图，默认不再额外调用规划模型。"
+//
+// 规划模型不是免费的：一次 ~3s 墙钟 + 一次模型调用，且它跟 observe/research
+// 抢同一份配额（docs/14 §3.8 实测：20 次规划把 nightly 从 132s 拉到 201s）。
+// 而实测（docs/14 §6）分层规划的增量**未稳定超过修正后的 BM25 基线**。
+//
+// 需要时用 `--plan` 显式开（复杂检索的按需增强），`--plan-only` 仍只看计划。
+const usePlan = process.argv.includes('--plan');
+const noPlan = !usePlan;
 
 // Not readonly: openStore only runs the column migrations when it can write,
 // and the usage-count columns (shadow/injected/used/effective) are needed by
