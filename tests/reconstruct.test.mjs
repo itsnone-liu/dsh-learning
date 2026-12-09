@@ -113,9 +113,34 @@ test('framework 落库只能是 candidate', () => {
   const row = db.prepare('SELECT kind, status, origin, content FROM cognition WHERE id = ?').get(r.id);
   assert.equal(row.kind, 'framework');
   assert.equal(row.status, 'candidate', '重构产出不能直接 active');
-  assert.equal(row.origin, 'analogy');
+  // 2026-12-09（审阅意见）：origin **不再硬编码成 'analogy'**。
+  // 这个提案没有声明 origin ⇒ 默认 induction（我们的经历归纳而来）。
+  // "框架天然是类比"正是 2026-12-07 已推翻的那条错误对应。
+  assert.equal(row.origin, 'induction', 'origin 未声明时默认 induction，不是硬编码 analogy');
   assert.ok(row.content.includes('需求弹性'));
   assert.ok(row.content.includes('新问题'));
+  db.close();
+});
+
+test('framework 的 origin 由模型声明，不硬编码', () => {
+  const db = openStore(':memory:', { readonly: false });
+  const base = {
+    should_reconstruct: true,
+    direction: '把承接看作价格敏感的需求曲线',
+    reason: '前提错了',
+    borrowed_from: '经济学中的需求弹性',
+    new_question: '承接强度对价格的敏感度函数形状是什么？',
+    how_to_check: '用 pm/am 分段数据拟合斜率',
+  };
+  // 模型声明 analogy ⇒ 落库就是 analogy
+  const r1 = persistFramework(db, { ...base, origin: 'analogy' });
+  assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r1.id).origin, 'analogy');
+  // 模型声明 induction（哪怕 kind 是 framework）⇒ 落库就是 induction
+  const r2 = persistFramework(db, { ...base, origin: 'induction' });
+  assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r2.id).origin, 'induction');
+  // 声明了非法值 ⇒ 退回默认 induction，不写脏值
+  const r3 = persistFramework(db, { ...base, origin: 'bogus' });
+  assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r3.id).origin, 'induction');
   db.close();
 });
 

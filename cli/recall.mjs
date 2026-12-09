@@ -54,7 +54,10 @@ const wantJson = process.argv.includes('--json');
 const noPlan = process.argv.includes('--no-plan');
 const planOnly = process.argv.includes('--plan-only');
 
-const db = openStore(config.dbPath, { readonly: true });
+// Not readonly: openStore only runs the column migrations when it can write,
+// and the usage-count columns (shadow/injected/used/effective) are needed by
+// the tiering. A read-only open on an un-migrated library would crash.
+const db = openStore(config.dbPath);
 
 // The tier plan needs to know what the store holds in this scope.
 const tierCounts = countTiersOf(db, { machine_id: machine, project });

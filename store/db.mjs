@@ -86,6 +86,27 @@ CREATE TABLE IF NOT EXISTS cognition (
   last_recalled_at INTEGER,
   recall_count    INTEGER NOT NULL DEFAULT 0,
   retired_reason  TEXT,
+  -- 2026-12-09（审阅意见）：**把"被选中"和"被使用"拆成不同的计数**。
+  --
+  -- 原来的 recall_count 只有一个含义，而 nightly 的**影子召回**也会写它。
+  -- 于是形成了一个正反馈：
+  --   影子召回选中 → recall_count+1 → 进 hot 层 → 后续影子召回更容易选中它
+  -- 这是检索机制在**强化自己的偏好**，不是真实的使用信号。
+  --
+  -- 四个字段各有各的语义：
+  --   shadow_selected_count —— 影子召回选中次数（**模拟**，不能当使用证据）
+  --   injected_count       —— 真正进入模型上下文的次数
+  --   used_count           —— 有证据表明被实际运用的次数
+  --   effective_count      —— 使用后确实产生有效贡献的次数
+  --
+  -- **hot/warm 的划分只能依据后三个**，不能用第一个。
+  -- recall_count 保留为"总召回次数"的兼容读数（= shadow + injected）。
+  shadow_selected_count INTEGER NOT NULL DEFAULT 0,
+  injected_count       INTEGER NOT NULL DEFAULT 0,
+  used_count           INTEGER NOT NULL DEFAULT 0,
+  effective_count      INTEGER NOT NULL DEFAULT 0,
+  last_injected_at     INTEGER,
+  last_used_at         INTEGER,
   -- 2026-12-07 第 0 步：把"认知的抽象程度"和"认知的来源"拆成两个维度。
   -- 原来 kind 一个字段同时表达两件事（insight 是程度、lesson 是类型），
   -- 导致无法表达"这是一条来自类比的 insight"，也无法区分
@@ -292,6 +313,21 @@ function migrate(db) {
   if (!cfCols.includes('attempts')) {
     db.exec("ALTER TABLE collected_file ADD COLUMN attempts INTEGER DEFAULT 0");
   }
+  // 2026-12-09：使用计数分列（影子选中 / 真正注入 / 被使用 / 有效贡献）。
+  // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须显式 ALTER。
+  for (const [col, ddl] of [
+    ['shadow_selected_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['injected_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['used_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['effective_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['last_injected_at', 'INTEGER'],
+    ['last_used_at', 'INTEGER'],
+  ]) {
+    if (!cogCols.includes(col)) {
+      db.exec(`ALTER TABLE cognition ADD COLUMN ${col} ${ddl}`);
+    }
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS cognition_usage ON cognition(used_count, effective_count)");
 }
 
 export function getMeta(db, key, fallback = null) {

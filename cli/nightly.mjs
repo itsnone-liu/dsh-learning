@@ -16,7 +16,7 @@ import { observeSessions } from '../learner/observe-session.mjs';
 import { runResearch, researchSeed } from '../learner/research.mjs';
 import { proposeTopicGroups, buildTopicSeed } from '../learner/topics.mjs';
 import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
-import { recall, logShadow, markRecalled, planTieredRecall } from '../recall/recall.mjs';
+import { recall, logShadow, markShadowSelected, planTieredRecall } from '../recall/recall.mjs';
 import { countTiersOf } from '../recall/tiers.mjs';
 import { memoryHealth } from '../lib/memory-health.mjs';
 import { existsSync } from 'node:fs';
@@ -141,9 +141,12 @@ for (const ep of recent) {
     plan,
   });
   logShadow(db, { query: objective, picked: out.picked, chars: out.chars, plan });
-  // Count the use — this is what gives the tiering its frequency signal.
+  // ⚠️ 影子计数，**不是**使用计数（审阅意见 2026-12-09）。
+  // 影子召回选中 ≠ Agent 真的用了这条记忆；用影子结果算活跃度会形成
+  // "选中→更热→更容易被选中"的自我强化。真实的注入/使用计数由
+  // markInjected / markUsed 记录（agent 侧接线后才有）。
   if (out.picked.length) {
-    markRecalled(db, out.picked.map((p) => p.id));
+    markShadowSelected(db, out.picked.map((p) => p.id));
     shadowLogged += 1;
   }
   for (const [t, n] of Object.entries(out.tiers ?? {})) tierMix[t] = (tierMix[t] ?? 0) + n;

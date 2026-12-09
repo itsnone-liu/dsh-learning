@@ -39,6 +39,7 @@
  *
  * @module dsh-learning/recall/graph
  */
+import { parseRef } from '../learner/refs.mjs';
 
 /**
  * Extract evidence refs from a cognition row.
@@ -61,29 +62,37 @@ export function refsOf(row) {
 /**
  * The "moment" key of an evidence ref.
  *
- * A ref looks like `session-abc:1895`. The session id alone is too coarse (one
- * session holds many episodes); the full `session:seq` is too fine (the same
- * episode is cited at many different seq numbers). The **episode id** is the
- * right granularity — dsh-learning's episode ids are `session#turn`, and the
- * refs' session prefix plus the episode id share the session part.
+ * A ref looks like `session-abc:1895` or `session-abc#t3`. The session id alone
+ * is too coarse (one session holds many episodes); the full ref is too fine
+ * (the same episode is cited at many different seq numbers).
  *
- * We therefore group by the **session id** of the ref, and additionally by the
- * **episode id** when the row cites one. Both are useful edges; the session
- * edge is the coarse one, the episode edge the precise one.
+ * ⚠️ 2026-12-09（审阅意见）：**必须复用 `learner/refs.mjs` 的 `parseRef`**，
+ * 否则两种证据格式的归一化不完整。
+ *
+ * 库里两种格式并存（实测：`session:seq` 163 条 / `session#tN` 36 条），
+ * 而 `session#tN` **本来就带 episode id**——之前 `momentKey` 只认冒号，
+ * 于是所有 `#tN` 格式的 ref 都被当成"没有冒号 ⇒ session 就是整个字符串"，
+ * 归一化错了。
+ *
+ * `parseRef` 是库里的权威解析器（它还处理了畸形格式 `session:tNN`），
+ * 这里直接用它，而不是再写一份。
  *
  * @param {string} ref
- * @returns {{session:string, episode:string|null}}
+ * @returns {{session:string, episode:string|null, seq:number|null, exact:string}}
  */
 export function momentKey(ref) {
-  const s = String(ref ?? '');
-  const idx = s.lastIndexOf(':');
-  if (idx === -1) return { session: s, episode: null };
-  const session = s.slice(0, idx);
-  const seq = s.slice(idx + 1);
-  // dsh-learning episode ids are "<session>#<turn>"; refs carry "<session>:<seq>".
-  // The session id in refs is the full session uuid, so the episode id cannot be
-  // reconstructed from a ref alone — session granularity it is.
-  return { session, episode: null, seq };
+  const raw = String(ref ?? '').trim();
+  const parsed = parseRef(raw);
+  return {
+    session: parsed.sessionId || raw,
+    // `session#tN` carries its episode id; `session:seq` does not.
+    episode: parsed.episodeId ?? null,
+    seq: parsed.seq ?? null,
+    // The exact-moment key: the episode id when known, else the full ref.
+    // Two rows citing the same episode id are citing the same moment even if
+    // one of them wrote it in the other format.
+    exact: parsed.episodeId ?? raw,
+  };
 }
 
 /**
@@ -110,18 +119,21 @@ export function momentKey(ref) {
  *   edges: [{src, dst, shared, kind, strength}]
  */
 export function buildCoEvidenceGraph(rows) {
-  /** exact ref -> [cognition ids] */
+  /** exact moment -> [cognition ids] */
   const byRef = new Map();
   /** session -> [cognition ids] */
   const bySession = new Map();
   for (const row of rows) {
     const id = String(row.id);
     for (const ref of refsOf(row)) {
-      if (!byRef.has(ref)) byRef.set(ref, new Set());
-      byRef.get(ref).add(id);
-    }
-    for (const ref of refsOf(row)) {
-      const { session } = momentKey(ref);
+      // The strong key is the NORMALISED moment (refs.mjs's parseRef), so a
+      // `session#t3` ref and a `session:seq` ref that point at the same
+      // episode are recognised as the same moment.
+      const { exact, session } = momentKey(ref);
+      if (exact) {
+        if (!byRef.has(exact)) byRef.set(exact, new Set());
+        byRef.get(exact).add(id);
+      }
       if (!session) continue;
       if (!bySession.has(session)) bySession.set(session, new Set());
       bySession.get(session).add(id);

@@ -28,6 +28,7 @@
 
 
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
+import { ORIGINS, DEFAULT_ORIGIN } from './parse.mjs';
 import { withProvider, complete } from './llm.mjs';
 import { makeTools } from './research.mjs';
 
@@ -207,10 +208,16 @@ export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大
   "reason": "为什么值得/不值得",
   "borrowed_from": "你借用了哪个领域的什么结构（不是换个说法，是真的结构）",
   "new_question": "当前体系推不出的新问题（必填）",
-  "how_to_check": "怎么检验它（必填；可以用现有数据，也可以说明需要什么新数据）",
+  "how_to_check": "怎么检验它（必填；可以用现有数据，也可以说明什么新数据）",
+  "origin": "这个方向是怎么来的：induction（从我们的经历归纳出来的）| analogy（借了别的领域的结构）| external（来自外部资料）",
   "needs_new_data": false,
   "data_need": "若现有数据不够，需要什么数据来源"
 }}
+
+关于 "origin"：**框架不等于类比**。如果你实际上没有借用别的领域的结构，
+origin 就是 "induction"，哪怕产出的是一条框架。反过来也一样——
+借了别的领域的结构但产出的是方法论，那 origin 是 "analogy"。
+"borrowed_from" 为空时，origin 应该是 "induction"。
 
 `;
 
@@ -315,6 +322,17 @@ export function persistFramework(db, proposal, opts = {}) {
   // 推导出来还得**能检验**。
   if (!proposal.how_to_check) return { action: 'rejected', reason: 'no_how_to_check' };
 
+  // 2026-12-09（审阅意见）：origin **不能硬编码成 'analogy'**。
+  //
+  // 原来的写死等于说"框架天然是类比重构的产物"——这正是 2026-12-07
+  // 已经推翻的那条错误对应（"类比和归纳是认知形成的**方式**，方法论和框架
+  // 是认知形成的**结果**，两者应独立"）。一个纯归纳出来的框架也是框架。
+  //
+  // 所以：origin 由**模型自己声明**；没声明就默认 induction（我们的经历
+  // 归纳而来），而不是"框架必然是类比"。
+  const declared = String(proposal.origin ?? '').trim().toLowerCase();
+  const origin = ORIGINS.has(declared) ? declared : DEFAULT_ORIGIN;
+
   const id = `cog_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const now = Date.now();
   db.prepare(
@@ -337,9 +355,9 @@ export function persistFramework(db, proposal, opts = {}) {
     1,
     opts.confidence ?? 0.5,
     now, now, null, 0, null,
-    'analogy',              // 框架天然是类比重构的产物
+    origin,                 // 由模型声明；没声明就是 induction（不再是硬编码 analogy）
   );
-  return { action: 'inserted', id, status: 'candidate', claim };
+  return { action: 'inserted', id, status: 'candidate', claim, origin };
 }
 
 

@@ -26,7 +26,11 @@ import { countTiersOf, assignTiers } from '../recall/tiers.mjs';
 import { buildCoEvidenceGraph } from '../recall/graph.mjs';
 import { config } from '../config.mjs';
 
-const db = openStore(config.dbPath, { readonly: true });
+// NOT readonly: openStore only runs the column migrations when it can write.
+// A read-only open on a library that predates the usage-count columns would
+// fail with "no such column: shadow_selected_count" — and running the
+// migration is part of what this script should be checking.
+const db = openStore(config.dbPath);
 
 // The scopes present in the real library.
 const SCOPES = [
@@ -54,7 +58,9 @@ ok((counts.hot + counts.warm + counts.cold) > 0, '具体事实分了 hot/warm/co
 console.log('\n=== ② 抽象认知保护 ===');
 const ws = db.prepare(
   `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
-          confidence, last_recalled_at, recall_count, created_at, updated_at
+          confidence, last_recalled_at, recall_count, created_at, updated_at,
+            shadow_selected_count, injected_count, used_count, effective_count,
+            last_injected_at, last_used_at
      FROM cognition WHERE status = 'active'`,
 ).all();
 const tiers = assignTiers(ws, {});
@@ -89,23 +95,44 @@ ok(debugPlan.tier !== designPlan.tier, '模型对"排障"和"设计"给出了不
 
 // ── ⑤ the plan changes the outcome ──────────────────────────────────────
 console.log('\n=== ⑤ 接入召回主流程 ===');
-const withPlan = recall(db, {
+
+// (a) 排障请求：抽象记忆**不该**被注入（审阅：抽象的相关性无法用词面证明）
+const debugWith = recall(db, {
   query: 'compaction 失败 报错 maxTokens',
   machine_id: scope.machine, project: scope.project,
   limit: 5, maxChars: 1000, plan: debugPlan,
 });
-const without = recall(db, {
+const debugWithout = recall(db, {
   query: 'compaction 失败 报错 maxTokens',
   machine_id: scope.machine, project: scope.project,
   limit: 5, maxChars: 1000,
 });
-console.log('  有计划:', withPlan.tiers, withPlan.picked.map((p) => p.kind).join(','));
-console.log('  无计划:', without.tiers, without.picked.map((p) => p.kind).join(','));
-ok(withPlan.picked.length > 0 && without.picked.length > 0, '两条路径都有产出');
-ok(JSON.stringify(withPlan.picked.map((p) => p.kind))
-  !== JSON.stringify(without.picked.map((p) => p.kind)),
+console.log('  排障·有计划:', debugWith.tiers, debugWith.picked.map((p) => p.kind).join(','));
+console.log('  排障·无计划:', debugWithout.tiers, debugWithout.picked.map((p) => p.kind).join(','));
+ok(debugWith.picked.length > 0 && debugWithout.picked.length > 0, '两条路径都有产出');
+ok(debugWith.picked.every((p) => p.kind !== 'insight'),
+  '排障回合不该被抽象认知挤占');
+
+// (b) 设计请求：模型点名要 archive ⇒ 抽象记忆必须能进来。
+//     这是"计划真的改变了结果"（不是空操作）的证据。
+const designWith = recall(db, {
+  query: '我们应该如何设计压缩策略才不容易踩坑',
+  machine_id: scope.machine, project: scope.project,
+  limit: 5, maxChars: 1000, plan: designPlan,
+});
+const designWithout = recall(db, {
+  query: '我们应该如何设计压缩策略才不容易踩坑',
+  machine_id: scope.machine, project: scope.project,
+  limit: 5, maxChars: 1000,
+});
+console.log('  设计·有计划:', designWith.tiers, designWith.picked.map((p) => p.kind).join(','));
+console.log('  设计·无计划:', designWithout.tiers, designWithout.picked.map((p) => p.kind).join(','));
+ok(designWith.picked.some((p) => p.kind === 'insight'),
+  '模型点名要 archive 时抽象记忆必须能进来');
+ok(JSON.stringify(designWith.picked.map((p) => p.kind))
+  !== JSON.stringify(designWithout.picked.map((p) => p.kind)),
   '计划确实改变了召回结果（不是空操作）');
-ok(withPlan.picked.every((p) => p.kind !== 'insight'),
+ok(debugWith.picked.every((p) => p.kind !== 'insight'),
   '排障回合不再被抽象认知挤占');
 
 console.log(failures === 0 ? '\n全部通过。\n' : `\n${failures} 项失败。\n`);

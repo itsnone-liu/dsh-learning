@@ -37,7 +37,10 @@
  * @module dsh-learning/recall/recall
  */
 import { searchCognition, scopeVisible } from '../store/db.mjs';
-import { assignTiers, applyTierWeights, groupByTier, tierBudgets, tierConfig, tierNameOf, DEFAULT_TIER_CONFIG } from './tiers.mjs';
+import {
+  assignTiers, applyTierWeights, groupByTier, tierBudgets, tierConfig, tierNameOf,
+  isAbstract as isAbstractRow, DEFAULT_TIER_CONFIG,
+} from './tiers.mjs';
 import { expandByGraph } from './graph.mjs';
 import { planRecall } from './progressive.mjs';
 
@@ -85,7 +88,9 @@ export function recall(db, req) {
   // empties the working set (and with it the graph and every tier).
   const workingSet = db.prepare(
     `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
-            confidence, last_recalled_at, recall_count, created_at, updated_at
+            confidence, last_recalled_at, recall_count, created_at, updated_at,
+            shadow_selected_count, injected_count, used_count, effective_count,
+            last_injected_at, last_used_at
        FROM cognition WHERE status = 'active'`,
   ).all();
 
@@ -173,35 +178,32 @@ export function recall(db, req) {
   const all = [...scored, ...expanded];
 
   /**
-   * Archive candidates that BM25 never matched.
+   * ABSTRACT rows that BM25 never matched — added to the CANDIDATE set only.
    *
    * A budget reservation is useless if the rows it reserves space for are not
    * even candidates. An `insight` is a generalisation — its wording rarely
    * shares tokens with the concrete question, so BM25 misses it **by
-   * construction**. That is exactly why it needs protection: it is the row
-   * most likely to be silently dropped, and the most valuable when it is found.
+   * construction**. That is exactly why it needs to be *findable*.
    *
-   * So the archive is **sampled**, not just budgeted: the top archive rows by
-   * confidence (and recency) enter the candidate set even with no lexical
-   * match. They enter with a low relevance score — they do not outrank a real
-   * match — but they occupy their reserved budget.
+   * ⚠️ 2026-12-09（审阅意见）：**候选 ≠ 注入**。
    *
-   * ⚠️ BUT ONLY WHEN THERE IS A QUERY TO BE RELEVANT TO.
+   * 审阅的批评：抽象记忆与当前任务的相关性**无法用词面相似度证明**。
+   * "这个回合需要一条关于系统工程的方法论吗"这个问题，只有模型能回答。
+   * 原实现让抽象记忆无条件占 35% 预算 ⇒ Agent 只是想查一个项目文件的位置，
+   * 也会被塞进一条关于系统工程的方法论。
    *
-   * Measured on the real library (2026-12-09): 14 of the 32 episodes from the
-   * last 24h have an **empty objective** ("?"). For those, BM25 matches
-   * nothing, and archive sampling then filled the ENTIRE result — the tier mix
-   * came out archive 19 / cold 7 / warm 5. That is not "protection", it is
-   * **noise injection**: the agent would be handed three unrelated
-   * abstractions and told nothing about its actual task.
+   * ⇒ 四个机制分开（审阅给的表）：
+   *   长期保留 → 抽象记忆受容量保护（curate.mjs）✓
+   *   检索候选 → 抽象记忆进候选集（扩大搜索范围）✓ 本段
+   *   当前注入 → **必须与当前任务相关** ⇒ 只在模型点名要 archive 这一族时注入
+   *   深层探索 → 允许模型主动寻找跨领域关联（尚未做，见文档待办）
    *
-   * ⇒ Sampling is gated on there being a real query signal. With no query,
-   * there is nothing for an abstraction to be relevant *to*.
+   * 所以抽象行进候选集，但默认**不占注入预算**——除非模型点名要它们。
    */
   const hasQuerySignal = hits.length > 0;
-  const archiveRows = visibleWorkingSet.filter((r) => tierNameOf(tierById, r.id) === 'archive');
+  const abstractRows = visibleWorkingSet.filter((r) => isAbstractRow(r));
   const alreadyPicked = new Set(all.map((r) => r.id));
-  const archiveCandidates = (hasQuerySignal ? archiveRows : [])
+  const abstractCandidates = (hasQuerySignal ? abstractRows : [])
     .filter((r) => !alreadyPicked.has(r.id))
     .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0)
       || (b.updated_at ?? 0) - (a.updated_at ?? 0))
@@ -213,10 +215,13 @@ export function recall(db, req) {
       relevance: 0,
       score: 0.05 * (r.confidence ?? 0.5),
       tierAdjusted: 0.05 * (r.confidence ?? 0.5),
-      archiveSampled: true,
+      abstractSampled: true,
+      // 审阅：抽象记忆默认**不注入**。只有模型点名要 archive 这一族时才注入。
+      // 这条标记由下面的选择环节读取。
+      injectAllowed: !cfg.archiveInjectOnlyWhenRequested,
     }));
 
-  const candidates = [...all, ...archiveCandidates];
+  const candidates = [...all, ...abstractCandidates];
   const groups = groupByTier(candidates);
 
   // The plan decides which tier is the *primary* one for this request; the
@@ -313,12 +318,45 @@ export function recall(db, req) {
    * hard a row has to work to earn a slot). The distinction between
    * "concrete facts" and "abstractions" is the *model's* judgement (what kind
    * of memory this turn needs). Conflating them made the plan a no-op.
+   *
+   * ⚠️ 2026-12-09（审阅意见）：**计划是"侧重"，不是"二选一"**。
+   *
+   * 审阅指出："一个复杂任务往往同时需要方法论和具体知识。"
+   * 原来的实现是**排他**的：模型要 archive ⇒ 具体的全不给；模型要 cold ⇒
+   * 抽象的全不给。那是过度简化。
+   *
+   * ⇒ 现在计划表达的是**侧重**：被点名的族拿多数预算，但另一族仍然可以
+   * 参与——只要它**与当前任务相关**（对具体事实是词面命中；对抽象记忆
+   * 则要求模型点名，因为抽象的相关性无法用词面证明）。
    */
   const wantsAbstractions = primary === 'archive';
-  const matchesPlan = (tier) => {
-    if (!primary) return true;
-    if (wantsAbstractions) return tier === 'archive';
-    return tier !== 'archive';
+
+  /**
+   * May a row of this tier be injected at all?
+   *
+   * 抽象记忆：**只有模型点名要 archive 这一族时才允许注入**。
+   * 这就是审阅那张表的"当前注入 → 必须与当前任务相关"。
+   *
+   * ⚠️ "BM25 匹配上了"**不能**当作相关性证明。
+   *
+   * 实测（真实库）：问"compaction 失败 报错 maxTokens"时，BM25 也返回了
+   * 一条 SSH 端口的 insight，它的归一化 relevance 只有 **0.069**——
+   * 也就是说 BM25 只是**勉强**排进了候选，不是真的相关。
+   * 如果用 `relevance > 0` 当闸门，这条 SSH 洞察就会被注入到一个
+   * 排障请求里——**这正是审阅批评的那种噪声**。
+   *
+   * ⇒ 抽象行的注入闸门是**模型点名**，不是词面分。
+   * 只有当抽象行被**图谱**明确关联（co-evidence 命中）时，
+   * 才认为它与当前任务有关——那是有证据的关联，不是词面巧合。
+   */
+  const mayInject = (tier, row) => {
+    if (tier !== 'archive') return true;
+    if (!cfg.archiveInjectOnlyWhenRequested) return true;
+    // A graph edge is real evidence of relatedness (same moment), unlike a
+    // marginal BM25 score.
+    if (row.graphShared) return true;
+    // Otherwise: only the model's explicit request opens the door.
+    return wantsAbstractions;
   };
 
   const capFor = (tier) => {
@@ -340,17 +378,11 @@ export function recall(db, req) {
     const rows = groups[tier] ?? [];
     if (!rows.length) continue;
     const cap = capFor(tier);
-    // The plan expresses a preference for a KIND of memory. When it disagrees
-    // with the tier we are in, that tier's rows are skipped — but only while
-    // there is still something the plan DID ask for left to give.
-    const planWantsThis = matchesPlan(tier);
 
     for (const row of rows) {
       if (picked.length >= limit && tier !== 'archive') break;
-      if (!planWantsThis) {
-        // Skip, but remember that we skipped, so we can fall back below.
-        continue;
-      }
+      // 抽象记忆的注入门槛（审阅）：必须与当前任务相关。
+      if (!mayInject(tier, row)) continue;
       const line = lineOf(row);
       const cost = line.length + 1;
       if (tier === 'archive') {
@@ -427,14 +459,79 @@ export function logShadow(db, { query, picked, chars, session_id = null, would_i
 /**
  * Note use of a recalled row (drives idle-based retirement and tier assignment).
  *
- * IMPORTANT: this must actually be called, or `recall_count` stays 0 forever and
- * the frequency half of the tiering has no signal — every row would be "cold"
- * and the hot/warm distinction would be dead code. Measured on the real library
- * (2026-12-09): 0 of 99 rows had recall_count > 0 because nothing ever called
- * this. The nightly does now.
+ * ⚠️ 2026-12-09（审阅意见）：**"被选中"和"被使用"必须分开计数**。
+ *
+ * 原来的 `markRecalled()` 只涨一个 `recall_count`，而 nightly 的**影子召回**
+ * 也调它。于是形成正反馈：
+ *
+ *   影子召回选中 → recall_count+1 → 进 hot 层 → 后续影子召回更容易选中它
+ *
+ * 这是检索机制在**强化自己的偏好**，不是真实的使用信号——
+ * 和"用同一个反馈源强化自己"是同一类错误。
+ *
+ * ⇒ 现在有四个计数，各有语义：
+ *   shadow_selected_count —— 影子召回选中（**模拟**，不能当使用证据）
+ *   injected_count       —— 真正进入模型上下文
+ *   used_count           —— 有证据表明被实际运用
+ *   effective_count      —— 使用后确实产生有效贡献
+ *
+ * **hot/warm 的划分只看后三个**（见 tiers.mjs 的 activityOf）。
+ *
+ * 本函数保留为**影子**计数器的专用入口（名字改过以免再被误用）；
+ * 真实注入/使用分别由 markInjected / markUsed / markEffective 记录。
  */
 export function markRecalled(db, ids) {
+  return markShadowSelected(db, ids);
+}
+
+/**
+ * Record a SHADOW selection (simulation only — must not drive activity tiers).
+ * @param {object} db
+ * @param {string[]} ids
+ */
+export function markShadowSelected(db, ids) {
   const now = Date.now();
-  const stmt = db.prepare('UPDATE cognition SET recall_count = recall_count + 1, last_recalled_at = ? WHERE id = ?');
+  const stmt = db.prepare(
+    'UPDATE cognition SET shadow_selected_count = shadow_selected_count + 1, '
+    + 'recall_count = recall_count + 1, last_recalled_at = ? WHERE id = ?',
+  );
   for (const id of ids) stmt.run(now, id);
+}
+
+/**
+ * Record that a row actually entered the model's context.
+ * @param {object} db
+ * @param {string[]} ids
+ */
+export function markInjected(db, ids) {
+  const now = Date.now();
+  const stmt = db.prepare(
+    'UPDATE cognition SET injected_count = injected_count + 1, last_injected_at = ? WHERE id = ?',
+  );
+  for (const id of ids) stmt.run(now, id);
+}
+
+/**
+ * Record evidence that a row was actually used by the agent.
+ * @param {object} db
+ * @param {string[]} ids
+ */
+export function markUsed(db, ids) {
+  const now = Date.now();
+  const stmt = db.prepare(
+    'UPDATE cognition SET used_count = used_count + 1, last_used_at = ? WHERE id = ?',
+  );
+  for (const id of ids) stmt.run(now, id);
+}
+
+/**
+ * Record that a used row produced an effective contribution.
+ * @param {object} db
+ * @param {string[]} ids
+ */
+export function markEffective(db, ids) {
+  const stmt = db.prepare(
+    'UPDATE cognition SET effective_count = effective_count + 1 WHERE id = ?',
+  );
+  for (const id of ids) stmt.run(id);
 }

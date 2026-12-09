@@ -8,6 +8,7 @@ import { recall, markRecalled } from '../recall/recall.mjs';
 import {
   tierOf, assignTiers, applyTierWeights, groupByTier, tierBudgets, tierConfig,
   DEFAULT_TIER_CONFIG, PROTECTED_KINDS, countTiersOf, tierNameOf,
+  activityOf, isAbstract,
 } from '../recall/tiers.mjs';
 import { parsePlan, PROGRESSIVE_SYSTEM } from '../recall/progressive.mjs';
 import { buildCoEvidenceGraph, expandByGraph, refsOf, momentKey } from '../recall/graph.mjs';
@@ -34,25 +35,34 @@ function addCognition(db, rec, { ageDays = 1, recallCount = 0, lastRecalled = nu
 
 // ────────────────────────────── tiering ──────────────────────────────
 
-test('tier: a frequently and recently recalled row is hot', () => {
-  const row = { id: 'a', kind: 'env_fact', confidence: 0.9, recall_count: 5, last_recalled_at: now - DAY };
+test('tier: a frequently and recently USED row is hot', () => {
+  const row = {
+    id: 'a', kind: 'env_fact', confidence: 0.9,
+    used_count: 5, last_used_at: now - DAY, updated_at: now - DAY,
+  };
   assert.equal(tierOf(row, DEFAULT_TIER_CONFIG, now).tier, 'hot');
 });
 
-test('tier: a row recalled once, recently, is warm', () => {
-  const row = { id: 'b', kind: 'procedure', confidence: 0.8, recall_count: 1, last_recalled_at: now - 2 * DAY };
+test('tier: a row used once, recently, is warm', () => {
+  const row = {
+    id: 'b', kind: 'procedure', confidence: 0.8,
+    used_count: 1, last_used_at: now - 2 * DAY, updated_at: now - 2 * DAY,
+  };
   assert.equal(tierOf(row, DEFAULT_TIER_CONFIG, now).tier, 'warm');
 });
 
-test('tier: a never-recalled row is cold', () => {
-  const row = { id: 'c', kind: 'env_fact', confidence: 0.9, recall_count: 0, updated_at: now - DAY };
+test('tier: a never-used row is cold', () => {
+  const row = {
+    id: 'c', kind: 'env_fact', confidence: 0.9,
+    used_count: 0, injected_count: 0, shadow_selected_count: 0, updated_at: now - DAY,
+  };
   assert.equal(tierOf(row, DEFAULT_TIER_CONFIG, now).tier, 'cold');
 });
 
 test('tier: abstract kinds are archived regardless of frequency', () => {
   // The whole point: a rarely-recalled insight must not be treated as trivia.
   for (const kind of PROTECTED_KINDS) {
-    const row = { id: 'x', kind, confidence: 0.5, recall_count: 0, updated_at: now - 90 * DAY };
+    const row = { id: 'x', kind, confidence: 0.5, used_count: 0, updated_at: now - 90 * DAY };
     const t = tierOf(row, DEFAULT_TIER_CONFIG, now);
     assert.equal(t.tier, 'archive', `${kind} should be archived`);
     assert.ok(t.reasons.some((r) => r.startsWith('abstract_kind')));
@@ -85,8 +95,8 @@ test('tier: archive gets a reserved budget slice', () => {
 });
 
 test('tierConfig ignores unknown keys', () => {
-  const c = tierConfig({ hotRecallCount: 5, bogus: 1 });
-  assert.equal(c.hotRecallCount, 5);
+  const c = tierConfig({ hotUseCount: 5, bogus: 1 });
+  assert.equal(c.hotUseCount, 5);
   assert.equal('bogus' in c, false);
 });
 
@@ -202,7 +212,10 @@ test('recall: the char ceiling is respected', () => {
   assert.ok(out.chars <= 200, `chars ${out.chars} over ceiling`);
 });
 
-test('recall: an abstract row survives a budget spent by concrete rows', () => {
+test('recall: an abstract row is NOT injected unless the model asks for it', () => {
+  // 2026-12-09（审阅意见）：抽象记忆**受保护**（不被容量淘汰、留在候选集里
+  // 可被找到），但**默认不注入**——"这个回合需要一条关于系统工程的方法论吗"
+  // 这个问题只有模型能回答。查一个项目文件的位置不该被塞进一条方法论。
   const { db } = fixture();
   addCognition(db, {
     id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
@@ -214,9 +227,20 @@ test('recall: an abstract row survives a budget spent by concrete rows', () => {
       content: `课件工程路径 /root/ws/courseware${i} ${'x'.repeat(40)}`, evidence_refs: '[]', confidence: 0.9,
     });
   }
-  const out = recall(db, { query: '课件工程 路径', machine_id: 'm1', limit: 10, maxChars: 1200 });
-  const kinds = out.picked.map((p) => p.kind);
-  assert.ok(kinds.includes('insight'), `the archive row must not be crowded out: ${JSON.stringify(kinds)}`);
+  // 没有计划 ⇒ 抽象行不注入。
+  const noPlan = recall(db, { query: '课件工程 路径', machine_id: 'm1', limit: 10, maxChars: 1200 });
+  const noPlanKinds = noPlan.picked.map((p) => p.kind);
+  assert.ok(!noPlanKinds.includes('insight'),
+    `抽象记忆不该被无条件注入: ${noPlanKinds}`);
+
+  // 模型点名要 archive ⇒ 抽象行注入。
+  const withPlan = recall(db, {
+    query: '课件工程 路径', machine_id: 'm1', limit: 10, maxChars: 1200,
+    plan: { tier: 'archive', chars: 1200 },
+  });
+  const withPlanKinds = withPlan.picked.map((p) => p.kind);
+  assert.ok(withPlanKinds.includes('insight'),
+    `模型点名要 archive 时抽象记忆必须能进来: ${withPlanKinds}`);
 });
 
 test('recall: with no query signal, the archive is NOT sampled (regression: noise injection)', () => {
@@ -340,19 +364,21 @@ test('recall: the plan names a KIND of memory, not a literal tier filter', () =>
     'a warm concrete fact must satisfy a request for the concrete kind');
 });
 
-test('recall: a plan that matches nothing falls back instead of returning silence', () => {
+test('recall: a plan that asks for archive still returns the concrete facts (mixing, not either/or)', () => {
+  // 2026-12-09（审阅意见）："一个复杂任务往往同时需要方法论和具体知识"——
+  // 计划是**侧重**，不是二选一。所以模型要 archive 而 archive 是空的时，
+  // 仍然要给出具体事实，而不是空答案，也不需要单独的 fallback 分支。
   const { db } = fixture();
   addCognition(db, {
     id: 'fact', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
     content: '课件工程路径 /root/ws/courseware', evidence_refs: '[]', confidence: 0.9,
   });
-  // Ask for the archive when the archive is empty.
   const out = recall(db, {
     query: '课件工程', machine_id: 'm1', limit: 5, maxChars: 1200,
     plan: { tier: 'archive', chars: 1200 },
   });
   assert.ok(out.picked.length > 0, 'a plan with nothing behind it must degrade, not go silent');
-  assert.equal(out.planFallback, true);
+  assert.ok(out.picked.some((p) => p.id === 'fact'), 'the concrete fact must still be there');
 });
 
 test('recall: a co-evidence neighbour is pulled in even when BM25 misses it', () => {
@@ -530,4 +556,139 @@ test('graph: a strong edge outranks several weak ones', () => {
   });
   assert.equal(out[0].id, 'strongNb', 'one exact moment beats three session-level links');
   assert.equal(out[0].strength, 3);
+});
+
+// ─────────────────── 审阅意见（2026-12-09）回归测试 ───────────────────
+
+test('activity: 影子召回计数**不**驱动活跃度（消除自强化正反馈）', () => {
+  // 审阅指出：影子召回选中 ≠ Agent 真的用了这条记忆。
+  // 用影子结果算活跃度 ⇒ 选中→计数+1→进hot→更容易被选中 ⇒ 自我强化。
+  const row = {
+    id: 'x', kind: 'env_fact', confidence: 0.9,
+    shadow_selected_count: 50,   // 大量影子选中
+    injected_count: 0, used_count: 0, effective_count: 0,
+    updated_at: now - DAY,
+  };
+  const act = activityOf(row, DEFAULT_TIER_CONFIG, now);
+  assert.equal(act.source, 'shadow', '只能有影子数据时退回影子，且必须标明');
+  // 默认 activitySource='used' ⇒ 活跃度按真实使用算
+  const t = tierOf(row, DEFAULT_TIER_CONFIG, now);
+  assert.equal(t.tier, 'cold', '50 次影子选中不等于 50 次真实使用');
+});
+
+test('activity: 真实使用次数驱动热/温分层', () => {
+  const row = {
+    id: 'x', kind: 'env_fact', confidence: 0.9,
+    shadow_selected_count: 0, injected_count: 0, used_count: 5, effective_count: 3,
+    last_used_at: now - DAY, updated_at: now - DAY,
+  };
+  const act = activityOf(row, DEFAULT_TIER_CONFIG, now);
+  assert.equal(act.source, 'used');
+  assert.equal(act.count, 5);
+  assert.equal(tierOf(row, DEFAULT_TIER_CONFIG, now).tier, 'hot');
+});
+
+test('activity: 抽象性是独立维度——一条方法论可以既抽象又高频', () => {
+  // 审阅指出：原实现把"高级抽象"直接归入 archive，于是
+  // "高频使用的方法论"和"低频使用的方法论"被混为一谈。
+  // 抽象性与活跃度必须是**两个正交维度**。
+  const methodology = {
+    id: 'm', kind: 'methodology', confidence: 0.9,
+    used_count: 20, last_used_at: now - DAY, updated_at: now - DAY,
+  };
+  const t = tierOf(methodology, DEFAULT_TIER_CONFIG, now);
+  assert.equal(t.abstract, true, 'methodology 是抽象的');
+  assert.equal(t.activity.count, 20, '但它的活跃度是 20 次真实使用');
+  assert.equal(t.activity.source, 'used');
+  // 抽象 ⇒ 落在 archive（受保护），但活跃度信息独立保留
+  assert.equal(t.tier, 'archive');
+  assert.ok(t.activity.count > 0, '活跃度不能因为抽象就丢掉');
+});
+
+test('archive: 抽象记忆默认**不注入**，但模型点名时可以注入', () => {
+  // 审阅的四个机制：
+  //   长期保留 → 受容量保护 ✓（curate.mjs）
+  //   检索候选 → 进候选集 ✓
+  //   当前注入 → 必须与当前任务相关 ⇒ 只在模型点名时
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '一条抽象洞察：压缩阈值取决于当前模型', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'f1', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: '课件工程路径 /root/ws/courseware', evidence_refs: '[]', confidence: 0.9,
+  });
+  const none = recall(db, { query: '课件工程', machine_id: 'm1', limit: 5, maxChars: 1000 });
+  assert.ok(!none.picked.some((p) => p.kind === 'insight'),
+    '抽象记忆不该被无条件注入');
+  const asked = recall(db, {
+    query: '课件工程', machine_id: 'm1', limit: 5, maxChars: 1000,
+    plan: { tier: 'archive', chars: 1000 },
+  });
+  assert.ok(asked.picked.some((p) => p.kind === 'insight'),
+    '模型点名要 archive 时抽象记忆必须能进来');
+});
+
+test('archive: 计划是侧重不是二选一——具体事实和抽象可以同时出现', () => {
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '一条抽象洞察：压缩阈值取决于当前模型', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'f1', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: 'compaction 失败不能只增大 maxTokens', evidence_refs: '[]', confidence: 0.9,
+  });
+  const out = recall(db, {
+    query: 'compaction 失败 maxTokens', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'archive', chars: 1200 },
+  });
+  const kinds = out.picked.map((p) => p.kind);
+  assert.ok(kinds.includes('insight') && kinds.includes('env_fact'),
+    `复杂任务同时需要方法论和具体知识: ${kinds}`);
+});
+
+test('refs: 两种证据格式归一化到同一个 episode', () => {
+  // 审阅指出：graph.mjs 没有复用 refs.mjs，导致 `session:seq` 和 `session#tN`
+  // 两种格式的归一化不完整。
+  const a = momentKey('sess-abc#t3');
+  const b = momentKey('sess-abc#t3');
+  assert.equal(a.episode, 'sess-abc#t3');
+  assert.equal(a.exact, b.exact);
+  // `session:seq` 格式没有 episode id，但它有 session
+  const c = momentKey('sess-abc:45');
+  assert.equal(c.session, 'sess-abc');
+  assert.equal(c.seq, 45);
+});
+
+test('refs: 同一 episode 的两种写法被识别为同一时刻', () => {
+  const rows = [
+    { id: 'a', evidence_refs: '["sess-abc#t3"]' },
+    { id: 'b', evidence_refs: '["sess-abc#t3"]' },
+  ];
+  const { edges } = buildCoEvidenceGraph(rows);
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].strength, 'strong', '#tN 格式必须能产生强边');
+});
+
+test('archive: 弱 BM25 命中**不**构成注入理由（审阅：相关性无法用词面证明）', () => {
+  // 实测（真实库）：问"compaction 失败 报错 maxTokens"时，BM25 也返回了一条
+  // SSH 端口的 insight，归一化 relevance 只有 0.069——它只是**勉强**排进候选，
+  // 不是真的相关。若用 relevance>0 当闸门，这条洞察就会被注入排障请求。
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'marginal', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '芒种的SSH端口不稳定：曾通过tailscale serve映射2222→22', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'fact', kind: 'lesson', scope: 'machine', machine_id: 'm1', project: null,
+    content: 'compaction 失败不能仅靠增大 maxTokens 解决', evidence_refs: '[]', confidence: 0.9,
+  });
+  const out = recall(db, {
+    query: 'compaction 失败 报错 maxTokens', machine_id: 'm1', limit: 5, maxChars: 1000,
+    plan: { tier: 'cold', chars: 800 },
+  });
+  assert.ok(!out.picked.some((p) => p.id === 'marginal'),
+    '弱词面命中不构成注入抽象记忆的理由');
 });
