@@ -89,15 +89,37 @@ export function momentKey(ref) {
 /**
  * Build the co-evidence graph over a set of cognition rows.
  *
+ * Two grades of edge, because "same session" is a much weaker signal than
+ * "same exact moment":
+ *
+ *   `co_moment` — the two rows cite the **identical** evidence ref
+ *                 ("session-X:45"). They were extracted from the same
+ *                 instant. **Strong.**
+ *   `co_session` — the two rows cite **different** refs of the same session.
+ *                 Same conversation, different moments. **Weak** — and on the
+ *                 real library one session produced 10 cognitions, i.e. 45
+ *                 weak edges among them. Treating that as "these are the same
+ *                 thing" is wrong.
+ *
+ * Measured on the real library (2026-12-09): 17 exact-ref pairs vs 96
+ * session-only pairs. The weak edges are useful for *discovery* but must not
+ * be weighted like the strong ones.
+ *
  * @param {Array} rows - cognition rows with id + evidence_refs
  * @returns {{edges:Array, neighbours:Map<string,Set<string>>}}
- *   edges: [{src, dst, shared, kind}]
+ *   edges: [{src, dst, shared, kind, strength}]
  */
 export function buildCoEvidenceGraph(rows) {
+  /** exact ref -> [cognition ids] */
+  const byRef = new Map();
   /** session -> [cognition ids] */
   const bySession = new Map();
   for (const row of rows) {
     const id = String(row.id);
+    for (const ref of refsOf(row)) {
+      if (!byRef.has(ref)) byRef.set(ref, new Set());
+      byRef.get(ref).add(id);
+    }
     for (const ref of refsOf(row)) {
       const { session } = momentKey(ref);
       if (!session) continue;
@@ -108,20 +130,36 @@ export function buildCoEvidenceGraph(rows) {
 
   const edges = [];
   const neighbours = new Map();
-  const addEdge = (a, b, shared, kind) => {
-    edges.push({ src: a, dst: b, shared, kind });
+  /** pairs already linked by a strong edge — don't add a weak duplicate */
+  const strongPairs = new Set();
+  const addEdge = (a, b, shared, kind, strength) => {
+    edges.push({ src: a, dst: b, shared, kind, strength });
     if (!neighbours.has(a)) neighbours.set(a, new Set());
     if (!neighbours.has(b)) neighbours.set(b, new Set());
     neighbours.get(a).add(b);
     neighbours.get(b).add(a);
   };
 
+  // Strong edges first: identical evidence ref.
+  for (const [ref, ids] of byRef) {
+    if (ids.size < 2) continue;
+    const list = [...ids].sort();
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        strongPairs.add(`${list[i]}|${list[j]}`);
+        addEdge(list[i], list[j], ref, 'co_moment', 'strong');
+      }
+    }
+  }
+
+  // Weak edges: same session, different moment.
   for (const [session, ids] of bySession) {
     if (ids.size < 2) continue;
     const list = [...ids].sort();
     for (let i = 0; i < list.length; i += 1) {
       for (let j = i + 1; j < list.length; j += 1) {
-        addEdge(list[i], list[j], session, 'co_session');
+        if (strongPairs.has(`${list[i]}|${list[j]}`)) continue;
+        addEdge(list[i], list[j], session, 'co_session', 'weak');
       }
     }
   }
@@ -135,29 +173,46 @@ export function buildCoEvidenceGraph(rows) {
  * already present are returned, and each is returned with the number of shared
  * moments so the caller can rank by strength.
  *
+ * Strong edges (same exact moment) count more than weak ones (same session):
+ * a strong edge is worth 3, a weak edge 1. So a neighbour linked by one
+ * strong moment outranks one linked by three weak session edges — which is
+ * the right order, because "same instant" really does mean "same thing".
+ *
  * @param {object} opts
  * @param {Array} opts.seeds - rows already selected by relevance
  * @param {Array} opts.allRows - every visible row (used to build the graph)
  * @param {Function} opts.visible - (row) => boolean, scope filter
  * @param {number} [opts.maxNeighbours]
- * @returns {Array<{id:string, shared:number, via:string[]}>}
+ * @returns {Array<{id:string, shared:number, strength:number, via:string[]}>}
  */
 export function expandByGraph({ seeds, allRows, visible, maxNeighbours = 4 }) {
   const visibleRows = allRows.filter(visible);
-  const { neighbours } = buildCoEvidenceGraph(visibleRows);
+  const { edges } = buildCoEvidenceGraph(visibleRows);
+
+  // Adjacency with edge strength: strong = 3, weak = 1.
+  const adjacency = new Map();
+  for (const e of edges) {
+    const w = e.strength === 'strong' ? 3 : 1;
+    if (!adjacency.has(e.src)) adjacency.set(e.src, new Map());
+    if (!adjacency.has(e.dst)) adjacency.set(e.dst, new Map());
+    adjacency.get(e.src).set(e.dst, (adjacency.get(e.src).get(e.dst) ?? 0) + w);
+    adjacency.get(e.dst).set(e.src, (adjacency.get(e.dst).get(e.src) ?? 0) + w);
+  }
+
   const seedIds = new Set(seeds.map((r) => String(r.id)));
   const counts = new Map();
 
   for (const seedId of seedIds) {
-    for (const nb of neighbours.get(seedId) ?? []) {
+    for (const [nb, w] of adjacency.get(seedId) ?? []) {
       if (seedIds.has(nb)) continue;
-      const cur = counts.get(nb) ?? { id: nb, shared: 0, via: [] };
+      const cur = counts.get(nb) ?? { id: nb, shared: 0, strength: 0, via: [] };
       cur.shared += 1;
+      cur.strength += w;
       cur.via.push(seedId);
       counts.set(nb, cur);
     }
   }
   return [...counts.values()]
-    .sort((a, b) => b.shared - a.shared || a.id.localeCompare(b.id))
+    .sort((a, b) => b.strength - a.strength || b.shared - a.shared || a.id.localeCompare(b.id))
     .slice(0, maxNeighbours);
 }

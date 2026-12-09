@@ -494,3 +494,40 @@ test('countTiersOf reports the tier population of a scope', () => {
   assert.equal(counts.cold, 1);
   assert.equal(counts.hot + counts.warm, 0);
 });
+
+// ────────────────────────────── graph strength ──────────────────────────────
+
+test('graph: an identical evidence ref is a STRONG edge, same session is WEAK', () => {
+  // Measured on the real library (2026-12-09): one session produced 10
+  // cognitions ⇒ 45 weak edges among them. Treating "same conversation" as
+  // "same thing" is wrong; "same exact moment" is right.
+  const rows = [
+    { id: 'a', evidence_refs: '["s1:10"]' },
+    { id: 'b', evidence_refs: '["s1:10"]' },   // same exact ref  → strong
+    { id: 'c', evidence_refs: '["s1:20"]' },   // same session   → weak
+    { id: 'd', evidence_refs: '["s2:10"]' },   // unrelated      → no edge
+  ];
+  const { edges } = buildCoEvidenceGraph(rows);
+  const strong = edges.filter((e) => e.strength === 'strong');
+  const weak = edges.filter((e) => e.strength === 'weak');
+  assert.equal(strong.length, 1);
+  assert.deepEqual([strong[0].src, strong[0].dst].sort(), ['a', 'b']);
+  assert.equal(weak.length, 2, 'a-b must not also get a weak duplicate');
+  assert.ok(edges.some((e) => e.kind === 'co_session'));
+  assert.ok(!edges.some((e) => e.src === 'd' || e.dst === 'd'), 'unrelated rows get no edge');
+});
+
+test('graph: a strong edge outranks several weak ones', () => {
+  const rows = [
+    { id: 'seed', evidence_refs: '["s1:1"]' },
+    { id: 'strongNb', evidence_refs: '["s1:1"]' },   // weight 3
+    { id: 'weakNb1', evidence_refs: '["s2:1"]' },    // weight 1
+    { id: 'weakNb2', evidence_refs: '["s3:1"]' },    // weight 1
+    { id: 'weakNb3', evidence_refs: '["s4:1"]' },    // weight 1
+  ];
+  const out = expandByGraph({
+    seeds: [{ id: 'seed' }], allRows: rows, visible: () => true, maxNeighbours: 5,
+  });
+  assert.equal(out[0].id, 'strongNb', 'one exact moment beats three session-level links');
+  assert.equal(out[0].strength, 3);
+});

@@ -150,14 +150,20 @@ export function recall(db, req) {
         const row = byId.get(e.id);
         if (!row) return null;
         const tier = tierNameOf(tierById, e.id);
+        // A graph edge is a weaker signal than a direct relevance match, so it
+        // starts below the matched rows but above an unrelated cold row.
+        //
+        // `strength` weights the edge: a shared *exact moment* (weight 3) is
+        // worth more than three shared sessions (weight 1 each) — "same
+        // instant" really does mean "same thing", "same conversation" does not.
+        const graphScore = 0.25 * Math.min(1, (e.strength ?? e.shared) / 3);
         return {
           ...row,
           tier,
-          // A graph edge is a weaker signal than a direct relevance match, so it
-          // starts below the matched rows but above an unrelated cold row.
-          score: 0.25 * Math.min(1, e.shared / 2),
-          tierAdjusted: 0.25 * Math.min(1, e.shared / 2),
+          score: graphScore,
+          tierAdjusted: graphScore,
           graphShared: e.shared,
+          graphStrength: e.strength ?? e.shared,
           graphVia: e.via,
         };
       })
