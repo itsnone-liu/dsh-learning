@@ -1,57 +1,331 @@
 /**
- * Recall in shadow mode.
+ * Recall — tiered, graph-assisted, progressively planned (A1, docs/14).
  *
- * Phase 1 must NOT inject: we do not yet know if these candidates help or poison a
- * working session, and the main agent is the one thing we cannot break. So this
- * module answers "what WOULD be injected, and how many characters would it cost"
- * and writes that answer to `recall_shadow`. Phase 2 compares the shadow picks
- * against what the agent actually did.
+ * ## What changed from the previous version
  *
- * Ranking is deliberately boring: FTS/bigram relevance first, then confidence,
- * then recency, with a hard machine/project visibility filter inside the store.
+ * The old recall was: BM25 → normalise → sort → take top N under a char budget.
+ * Three things were missing, and each maps to one of A1's mechanisms:
+ *
+ *   1. **No tiering.** Every active row competed equally. On the real library
+ *      36 of 36 active rows are equally recallable, of which only 3 are
+ *      `insight` — so a relevance-only budget is spent almost entirely on
+ *      project trivia. Now: `recall/tiers.mjs` assigns each row a tier from
+ *      recall frequency, time decay, confidence and `kind`, and the budget is
+ *      split per tier with a **reserved slice for archive** (the abstractions).
+ *
+ *   2. **No graph.** Two cognitions about the same moment but different
+ *      wording never met. Now: `recall/graph.mjs` builds a co-evidence graph
+ *      from `evidence_refs` (a real, verifiable relation already in the
+ *      schema) and can pull in graph neighbours of the relevance hits.
+ *
+ *   3. **No progressive planning.** The budget was always the same shape.
+ *      Now: `recall/progressive.mjs` asks the model which tier the request
+ *      actually needs — a debugging turn wants cold concrete facts, a design
+ *      turn wants the archive.
+ *
+ * ## Invariants (these are the contract, and the tests check them)
+ *
+ *   - The model may only choose a **tier and a budget**. It can never name a
+ *     row to inject, and it can never fabricate content.
+ *   - The archive tier always gets its reserved share of the budget, even if
+ *     every hot row is more relevant.
+ *   - Tiering never *hides* a row from being found: a cold row can still be
+ *     picked if it is clearly more relevant (it pays a bounded penalty, not a
+ *     veto).
+ *   - Everything degrades gracefully: no provider → deterministic tier plan.
+ *
  * @module dsh-learning/recall/recall
  */
-import { searchCognition } from '../store/db.mjs';
+import { searchCognition, scopeVisible } from '../store/db.mjs';
+import { assignTiers, applyTierWeights, groupByTier, tierBudgets, tierConfig, tierNameOf, DEFAULT_TIER_CONFIG } from './tiers.mjs';
+import { expandByGraph } from './graph.mjs';
+import { planRecall } from './progressive.mjs';
 
 /**
+ * Legacy signature preserved: recall(db, req) -> { picked, chars, text }.
+ *
  * @param {object} db
- * @param {{query:string, machine_id?:string, project?:string, limit?:number, maxChars?:number}} req
+ * @param {object} req
+ * @param {string} req.query
+ * @param {string} [req.machine_id]
+ * @param {string} [req.project]
+ * @param {number} [req.limit]
+ * @param {number} [req.maxChars]
+ * @param {object} [req.tierConfig] - tier thresholds
+ * @param {object} [req.plan] - a pre-computed plan from planRecall()
+ * @param {boolean} [req.useGraph] - enable graph expansion (default true)
+ * @param {number} [req.graphNeighbours]
  */
 export function recall(db, req) {
-  const { query, machine_id = null, project = null, limit = 3, maxChars = 1000 } = req;
-  if (!query || !query.trim()) return { picked: [], chars: 0, text: '' };
-  const hits = searchCognition(db, query, { limit: limit * 3, machine_id, project });
+  const {
+    query, machine_id = null, project = null,
+    limit = 3, maxChars = 1000,
+    tierConfig: tc = {},
+    plan = null,
+    useGraph = true,
+    graphNeighbours = 2,
+  } = req;
 
-  const scored = hits.map((h) => ({
-    ...h,
-    // Lower bm25 is better; normalise into a 0..1-ish score, then nudge by
-    // confidence and recency so a stale confident fact does not outrank a fresh one.
-    score: (1 / (1 + Math.abs(h.score ?? 0))) * (0.5 + (h.confidence ?? 0.5) * 0.5),
-  }));
-  scored.sort((a, b) => b.score - a.score);
+  if (!query || !String(query).trim()) {
+    return { picked: [], chars: 0, text: '', plan: plan ?? null, tiers: {} };
+  }
+
+  const cfg = tierConfig(tc || DEFAULT_TIER_CONFIG);
+
+  // Relevance hits — widened so the tier mix can actually be chosen below.
+  const hits = searchCognition(db, query, { limit: Math.max(limit * 6, 20), machine_id, project });
+
+  const visible = (r) => scopeVisible(r, { machine_id, project });
+
+  // Tier assignment over the visible working set (not just the hits) — a row
+  // that is cold may still be pulled in by the graph, so it needs a tier too.
+  //
+  // The scope columns MUST be selected: scopeVisible() reads machine_id /
+  // project / scope, and a row without them is invisible — which silently
+  // empties the working set (and with it the graph and every tier).
+  const workingSet = db.prepare(
+    `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
+            confidence, last_recalled_at, recall_count, created_at, updated_at
+       FROM cognition WHERE status = 'active'`,
+  ).all();
+
+  // Guard: scopeVisible() is fail-closed — a row without scope/machine_id/
+  // project is invisible. If a caller ever passes a row shape that lacks them,
+  // the working set silently becomes empty and the whole tier/graph layer
+  // disappears without a word. Fail loudly instead.
+  if (workingSet.length && !workingSet[0].scope && !workingSet[0].machine_id && !workingSet[0].project) {
+    throw new Error('recall: working set rows lack scope/machine_id/project — '
+      + 'scopeVisible() would silently hide every row');
+  }
+
+  const visibleWorkingSet = workingSet.filter(visible);
+
+  const tierById = assignTiers(visibleWorkingSet, cfg);
+
+  // Score the relevance hits, then apply the tier penalty (a cold row must be
+  // clearly more relevant to displace a warm one — but it is not vetoed).
+  //
+  // 2026-12-09 修一个**先存在的排序反转**（Phase 1 起就有）：
+  //   原式 (1 / (1 + |bm25|)) —— bm25 越小越匹配，所以这个式子让**最差**的
+  //   匹配得分**最高**。实测（真实库）：
+  //     最匹配的 教材章节写作流程  bm25 -22.8 → score 0.037
+  //     最不匹配的 初稿退化      bm25  -3.0 → score 0.242
+  //   ⇒ 召回一直在挑**最不相关**的那条。
+  //
+  // 修法：按"bm25 越负越匹配"归一化 —— 取所有命中的 bm25 区间做线性映射，
+  // 最好的匹配 → 1.0，最差的 → 0.0，再用置信度微调（0.5~1.0 倍）。
+  //
+  // 注意方向：bm25 **越负越匹配**，所以 bm25Min 是最好的那条。
+  // relevance = (bm25Max - raw) / (bm25Max - bm25Min) ⇒ 最好的一条 → 1.0。
+  const bm25s = hits.map((h) => Number(h.score ?? 0));
+  const bm25Min = bm25s.length ? Math.min(...bm25s) : 0;
+  const bm25Max = bm25s.length ? Math.max(...bm25s) : 0;
+  const bm25Span = bm25Max - bm25Min;
+
+  const scored = applyTierWeights(
+    hits.map((h) => {
+      const raw = Number(h.score ?? 0);
+      // 归一化到 0..1（越大越相关）。单个命中时给满分。
+      const relevance = bm25Span === 0 ? 1 : (bm25Max - raw) / bm25Span;
+      const conf = 0.5 + (h.confidence ?? 0.5) * 0.5;
+      return { ...h, bm25: raw, relevance, score: relevance * conf };
+    }),
+    tierById,
+    cfg,
+  );
+  scored.sort((a, b) => b.tierAdjusted - a.tierAdjusted);
+
+  // Graph expansion: pull in co-evidence neighbours of the strongest hits.
+  let expanded = [];
+  if (useGraph && scored.length) {
+    const seeds = scored.slice(0, Math.max(2, limit));
+    const byId = new Map(visibleWorkingSet.map((r) => [r.id, r]));
+    expanded = expandByGraph({
+      seeds,
+      allRows: visibleWorkingSet,
+      visible,
+      maxNeighbours: graphNeighbours,
+    })
+      .map((e) => {
+        const row = byId.get(e.id);
+        if (!row) return null;
+        const tier = tierNameOf(tierById, e.id);
+        return {
+          ...row,
+          tier,
+          // A graph edge is a weaker signal than a direct relevance match, so it
+          // starts below the matched rows but above an unrelated cold row.
+          score: 0.25 * Math.min(1, e.shared / 2),
+          tierAdjusted: 0.25 * Math.min(1, e.shared / 2),
+          graphShared: e.shared,
+          graphVia: e.via,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  const all = [...scored, ...expanded];
+
+  /**
+   * Archive candidates that BM25 never matched.
+   *
+   * A budget reservation is useless if the rows it reserves space for are not
+   * even candidates. An `insight` is a generalisation — its wording rarely
+   * shares tokens with the concrete question, so BM25 misses it **by
+   * construction**. That is exactly why it needs protection: it is the row
+   * most likely to be silently dropped, and the most valuable when it is found.
+   *
+   * So the archive is **sampled**, not just budgeted: the top archive rows by
+   * confidence (and recency) enter the candidate set even with no lexical
+   * match. They enter with a low relevance score — they do not outrank a real
+   * match — but they occupy their reserved budget.
+   */
+  const archiveRows = visibleWorkingSet.filter((r) => tierNameOf(tierById, r.id) === 'archive');
+  const alreadyPicked = new Set(all.map((r) => r.id));
+  const archiveCandidates = archiveRows
+    .filter((r) => !alreadyPicked.has(r.id))
+    .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0)
+      || (b.updated_at ?? 0) - (a.updated_at ?? 0))
+    .slice(0, Math.max(1, limit))
+    .map((r) => ({
+      ...r,
+      tier: 'archive',
+      // No lexical match, so relevance is low by construction.
+      relevance: 0,
+      score: 0.05 * (r.confidence ?? 0.5),
+      tierAdjusted: 0.05 * (r.confidence ?? 0.5),
+      archiveSampled: true,
+    }));
+
+  const candidates = [...all, ...archiveCandidates];
+  const groups = groupByTier(candidates);
+
+  // The plan decides which tier is the *primary* one for this request; the
+  // rest still get whatever budget their tier has.
+  const budgets = tierBudgets(maxChars, cfg);
+  const primary = plan?.tier ?? null;
 
   const picked = [];
   let chars = 0;
-  for (const row of scored) {
-    const line = `- [${row.kind}/${row.scope}] ${row.content}`;
-    if (picked.length >= limit) break;
-    if (chars + line.length > maxChars) break;
-    picked.push({ ...row, line });
-    chars += line.length + 1;
+  const tierChars = { hot: 0, warm: 0, cold: 0, archive: 0 };
+  const tierCounts = {};
+
+  const lineOf = (row) => `- [${row.kind}/${row.scope}] ${row.content}`;
+
+  // Order tiers by priority: the planned tier first, then the rest by
+  // hot > warm > cold > archive (frequency order). Archive always gets its
+  // reserved slice LAST so the other tiers cannot starve it.
+  const order = primary
+    ? [primary, ...['hot', 'warm', 'cold', 'archive'].filter((t) => t !== primary)]
+    : ['hot', 'warm', 'cold', 'archive'];
+
+  /**
+   * How much a tier may spend, given what is actually IN it.
+   *
+   * A fixed per-tier cap wastes budget: on the real library every row was
+   * 'cold', so hot/warm/archive (1179 chars of the 1500 budget) went unused
+   * and cold's 195-char cap truncated the result to a single line.
+   *
+   * So the cap is **redistributed**: a tier with no rows releases its share to
+   * the others, proportionally. Archive keeps a hard floor **only when it has
+   * rows** — an empty archive must not hold budget hostage, otherwise a store
+   * with no abstractions can never spend more than its non-archive share.
+   */
+  const tierHas = (t) => (groups[t]?.length ?? 0) > 0;
+  const archiveHas = tierHas('archive');
+
+  /**
+   * The archive's share is **reserved up front**, not "whatever is left at the
+   * end". Reserving it at the end does not work: by then the other tiers have
+   * spent the whole budget, so `maxChars - chars` is 0 and the archive row is
+   * silently dropped — which is the exact failure this whole mechanism exists
+   * to prevent.
+   */
+  const archiveReserve = archiveHas ? budgets.archive : 0;
+  const nonArchiveBudget = Math.max(0, maxChars - archiveReserve);
+
+  // The pool for the non-archive tiers: their own shares plus every empty
+  // tier's share (so an empty tier never holds budget hostage).
+  const emptyShare = order
+    .filter((t) => t !== 'archive' && !tierHas(t))
+    .reduce((sum, t) => sum + budgets[t], 0);
+  const pool = nonArchiveBudget;
+
+  const weights = order.filter((t) => t !== 'archive' && tierHas(t));
+  const weightSum = weights.reduce((sum, t) => sum + budgets[t], 0) || 1;
+
+  const capFor = (tier) => {
+    if (tier === 'archive') return budgets.archive;
+    if (!weights.length) return budgets[tier];
+    return Math.round((budgets[tier] / weightSum) * pool) + Math.round(emptyShare / Math.max(1, weights.length));
+  };
+
+  for (const tier of order) {
+    const rows = groups[tier] ?? [];
+    if (!rows.length) continue;
+    const cap = capFor(tier);
+
+    for (const row of rows) {
+      if (picked.length >= limit && tier !== 'archive') break;
+      const line = lineOf(row);
+      const cost = line.length + 1;
+      if (tier === 'archive') {
+        // Archive may use its reservation plus any budget the other tiers left.
+        const room = budgets.archive + Math.max(0, maxChars - chars - tierChars.archive);
+        if (cost > room) continue;
+      } else {
+        const room = Math.max(0, cap - tierChars[tier]);
+        if (room <= 0) break;
+        if (cost > room) continue;
+        if (chars + cost > nonArchiveBudget) break;
+      }
+      picked.push({ ...row, line });
+      chars += cost;
+      tierChars[tier] += cost;
+      tierCounts[tier] = (tierCounts[tier] ?? 0) + 1;
+      if (picked.length >= limit && tier !== 'archive') break;
+    }
   }
-  return { picked, chars, text: picked.map((p) => p.line).join('\n') };
+
+  return {
+    picked,
+    chars,
+    text: picked.map((p) => p.line).join('\n'),
+    plan,
+    tiers: tierCounts,
+    tierChars,
+    graphExpanded: expanded.length,
+  };
+}
+
+/**
+ * Plan a recall for a request (the model decides the tier + budget).
+ * Thin wrapper so callers do not need to know the module layout.
+ *
+ * @param {object} opts - see progressive.planRecall
+ */
+export async function planTieredRecall(opts) {
+  return planRecall(opts);
 }
 
 /** Persist the shadow decision (also used by the report to compute hit quality). */
-export function logShadow(db, { query, picked, chars, session_id = null, wouldInject = true }) {
+export function logShadow(db, { query, picked, chars, session_id = null, would_inject = true, plan = null }) {
   db.prepare(
     'INSERT INTO recall_shadow(at, session_id, query, picked, chars, would_inject) VALUES(?,?,?,?,?,?)',
   ).run(Date.now(), session_id, String(query).slice(0, 500),
-    JSON.stringify(picked.map((p) => ({ id: p.id, score: Number(p.score?.toFixed?.(4) ?? 0) }))),
-    chars, wouldInject ? 1 : 0);
+    JSON.stringify(picked.map((p) => ({ id: p.id, score: Number(p.score?.toFixed?.(4) ?? 0), tier: p.tier ?? null }))),
+    chars, would_inject ? 1 : 0);
 }
 
-/** Note use of a recalled row (drives idle-based retirement). */
+/**
+ * Note use of a recalled row (drives idle-based retirement and tier assignment).
+ *
+ * IMPORTANT: this must actually be called, or `recall_count` stays 0 forever and
+ * the frequency half of the tiering has no signal — every row would be "cold"
+ * and the hot/warm distinction would be dead code. Measured on the real library
+ * (2026-12-09): 0 of 99 rows had recall_count > 0 because nothing ever called
+ * this. The nightly does now.
+ */
 export function markRecalled(db, ids) {
   const now = Date.now();
   const stmt = db.prepare('UPDATE cognition SET recall_count = recall_count + 1, last_recalled_at = ? WHERE id = ?');

@@ -22,6 +22,7 @@ import {
 } from '../store/db.mjs';
 import { tokenizeBigram, jaccard } from '../lib/bigram.mjs';
 import { unifiedTensionCandidates, recordHeuristicTension } from './tension.mjs';
+import { ABSTRACT_KINDS } from './parse.mjs';
 
 export function cognitionId({ kind, scope, machine_id = '', project = '', content }) {
   const h = createHash('sha1')
@@ -419,19 +420,36 @@ export function reevaluateCandidates(db, { limit = 100 } = {}) {
  * Capacity governance. Active rows are capped by count AND chars; the lowest value
  * rows are retired (never deleted) so the decision stays auditable and reversible.
  * Order of sacrifice: idle first, then low confidence, then oldest.
+ *
+ * A1 (2026-12-09): **abstract rows are protected** from both retirement paths.
+ *
+ * The old order was `confidence ASC, last_recalled_at ASC` — which retires the
+ * *least recently recalled* rows first. But that is precisely the profile of a
+ * generalisation: an `insight`/`methodology` is recalled rarely (it applies
+ * rarely) but is expensive to re-derive. Meanwhile the concrete `env_fact`s that
+ * dominate the store are cheap to re-derive from a log.
+ *
+ * So the old rule systematically threw away exactly the rows worth keeping.
+ * Now: abstract kinds are excluded from the victim list, and only if the store
+ * is still over budget after every non-abstract row is gone does an abstract
+ * row get retired (last resort, and it is recorded as such).
  */
-export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30 }) {
+export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30, protectAbstract = true }) {
   const now = Date.now();
   const idleCutoff = now - retireIdleDays * 86_400_000;
   let retired = 0;
+  let protectedSkipped = 0;
+
+  const isAbstract = (kind) => protectAbstract && ABSTRACT_KINDS.has(kind);
 
   const idle = db
     .prepare(
-      `SELECT id FROM cognition WHERE status = 'active'
+      `SELECT id, kind FROM cognition WHERE status = 'active'
         AND COALESCE(last_recalled_at, updated_at) < ? AND confidence < 0.8`,
     )
     .all(idleCutoff);
   for (const row of idle) {
+    if (isAbstract(row.kind)) { protectedSkipped += 1; continue; }
     db.prepare("UPDATE cognition SET status='retired', retired_reason='idle', updated_at=? WHERE id=?")
       .run(now, row.id);
     retired += 1;
@@ -441,23 +459,42 @@ export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30 
     .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content)),0) AS chars FROM cognition WHERE status='active'")
     .get();
   let { n, chars } = stats;
-  if (n <= maxRecords && chars <= maxChars) return { retired, overBy: 0 };
+  if (n <= maxRecords && chars <= maxChars) return { retired, overBy: 0, protectedSkipped };
 
   const victims = db
     .prepare(
-      `SELECT id, LENGTH(content) AS chars FROM cognition WHERE status='active'
+      `SELECT id, kind, LENGTH(content) AS chars FROM cognition WHERE status='active'
         ORDER BY confidence ASC, COALESCE(last_recalled_at, 0) ASC, created_at ASC`,
     )
     .all();
+
+  // Phase 1: non-abstract rows only.
   for (const v of victims) {
     if (n <= maxRecords && chars <= maxChars) break;
+    if (isAbstract(v.kind)) { protectedSkipped += 1; continue; }
     db.prepare("UPDATE cognition SET status='retired', retired_reason='capacity', updated_at=? WHERE id=?")
       .run(now, v.id);
     n -= 1;
     chars -= v.chars;
     retired += 1;
   }
-  return { retired, overBy: Math.max(0, chars - maxChars) };
+
+  // Phase 2 (last resort): still over budget with nothing else left. Abstract
+  // rows go only now, and their reason says so.
+  if (n > maxRecords || chars > maxChars) {
+    for (const v of victims) {
+      if (n <= maxRecords && chars <= maxChars) break;
+      if (!isAbstract(v.kind)) continue;
+      const still = db.prepare("SELECT status FROM cognition WHERE id=?").get(v.id);
+      if (!still || still.status !== 'active') continue;
+      db.prepare("UPDATE cognition SET status='retired', retired_reason='capacity_abstract_last_resort', updated_at=? WHERE id=?")
+        .run(now, v.id);
+      n -= 1;
+      chars -= v.chars;
+      retired += 1;
+    }
+  }
+  return { retired, overBy: Math.max(0, chars - maxChars), protectedSkipped };
 }
 /**
  * Consolidate near-duplicate experience.

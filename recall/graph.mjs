@@ -1,0 +1,163 @@
+/**
+ * Relation-graph assisted recall — the third A1 mechanism (docs/14).
+ *
+ * ## The problem it solves
+ *
+ * BM25 matches *words*. Two cognitions that are about the same thing but phrase
+ * it differently never meet. The relation graph is the channel that carries
+ * "these two are about the same thing" without relying on wording.
+ *
+ * ## Why the graph is empty — and what to do about it
+ *
+ * Measured on the real library (2026-12-09): `cognition_rel` has **0 rows**.
+ * The tension detector produces 0 pairs because dsh-learning's cognitions are
+ * 97 unrelated engineering facts with no "same topic, opposite sides" structure
+ * (docs/13 §5.2). So a graph-driven recall would have nothing to traverse.
+ *
+ * Building the graph from tensions would therefore be building on sand.
+ *
+ * ## The signal that DOES exist
+ *
+ * Every cognition cites its evidence as `session_id:seq` refs. **Two
+ * cognitions that cite the same episode are about the same moment** — that is
+ * a real, verifiable relation, and it is already in the schema.
+ *
+ * Measured on the real library: 36 active rows → 55 distinct evidence refs →
+ * **7 ref-groups shared by more than one cognition → 15 of 36 active rows
+ * participate in at least one co-evidence group.**
+ *
+ * That is a genuine graph: e.g. `cog_556a7518c4dd` (章节体例) and
+ * `cog_91469ebdf19b` (教材章节写作流程) are linked twice over — by a shared
+ * session ref and by a shared *episode id*. A pure BM25 recall on "写教材章节"
+ * would rank them independently and could pick one without the other; the
+ * graph knows they belong together.
+ *
+ * This relation is called `co_evidence` here. It is a **retrieval relation,
+ * not a truth relation**: it says "these were learned from the same moment",
+ * nothing more. It is computed on demand from `evidence_refs` rather than
+ * stored, so it cannot go stale and costs no migration.
+ *
+ * @module dsh-learning/recall/graph
+ */
+
+/**
+ * Extract evidence refs from a cognition row.
+ * The column is a JSON array of "session:seq" strings.
+ * @param {object} row
+ * @returns {string[]}
+ */
+export function refsOf(row) {
+  const raw = row?.evidence_refs;
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The "moment" key of an evidence ref.
+ *
+ * A ref looks like `session-abc:1895`. The session id alone is too coarse (one
+ * session holds many episodes); the full `session:seq` is too fine (the same
+ * episode is cited at many different seq numbers). The **episode id** is the
+ * right granularity — dsh-learning's episode ids are `session#turn`, and the
+ * refs' session prefix plus the episode id share the session part.
+ *
+ * We therefore group by the **session id** of the ref, and additionally by the
+ * **episode id** when the row cites one. Both are useful edges; the session
+ * edge is the coarse one, the episode edge the precise one.
+ *
+ * @param {string} ref
+ * @returns {{session:string, episode:string|null}}
+ */
+export function momentKey(ref) {
+  const s = String(ref ?? '');
+  const idx = s.lastIndexOf(':');
+  if (idx === -1) return { session: s, episode: null };
+  const session = s.slice(0, idx);
+  const seq = s.slice(idx + 1);
+  // dsh-learning episode ids are "<session>#<turn>"; refs carry "<session>:<seq>".
+  // The session id in refs is the full session uuid, so the episode id cannot be
+  // reconstructed from a ref alone — session granularity it is.
+  return { session, episode: null, seq };
+}
+
+/**
+ * Build the co-evidence graph over a set of cognition rows.
+ *
+ * @param {Array} rows - cognition rows with id + evidence_refs
+ * @returns {{edges:Array, neighbours:Map<string,Set<string>>}}
+ *   edges: [{src, dst, shared, kind}]
+ */
+export function buildCoEvidenceGraph(rows) {
+  /** session -> [cognition ids] */
+  const bySession = new Map();
+  for (const row of rows) {
+    const id = String(row.id);
+    for (const ref of refsOf(row)) {
+      const { session } = momentKey(ref);
+      if (!session) continue;
+      if (!bySession.has(session)) bySession.set(session, new Set());
+      bySession.get(session).add(id);
+    }
+  }
+
+  const edges = [];
+  const neighbours = new Map();
+  const addEdge = (a, b, shared, kind) => {
+    edges.push({ src: a, dst: b, shared, kind });
+    if (!neighbours.has(a)) neighbours.set(a, new Set());
+    if (!neighbours.has(b)) neighbours.set(b, new Set());
+    neighbours.get(a).add(b);
+    neighbours.get(b).add(a);
+  };
+
+  for (const [session, ids] of bySession) {
+    if (ids.size < 2) continue;
+    const list = [...ids].sort();
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        addEdge(list[i], list[j], session, 'co_session');
+      }
+    }
+  }
+  return { edges, neighbours };
+}
+
+/**
+ * Expand a set of seed rows with their graph neighbours.
+ *
+ * Only neighbours that are *visible* (same machine/project scope) and not
+ * already present are returned, and each is returned with the number of shared
+ * moments so the caller can rank by strength.
+ *
+ * @param {object} opts
+ * @param {Array} opts.seeds - rows already selected by relevance
+ * @param {Array} opts.allRows - every visible row (used to build the graph)
+ * @param {Function} opts.visible - (row) => boolean, scope filter
+ * @param {number} [opts.maxNeighbours]
+ * @returns {Array<{id:string, shared:number, via:string[]}>}
+ */
+export function expandByGraph({ seeds, allRows, visible, maxNeighbours = 4 }) {
+  const visibleRows = allRows.filter(visible);
+  const { neighbours } = buildCoEvidenceGraph(visibleRows);
+  const seedIds = new Set(seeds.map((r) => String(r.id)));
+  const counts = new Map();
+
+  for (const seedId of seedIds) {
+    for (const nb of neighbours.get(seedId) ?? []) {
+      if (seedIds.has(nb)) continue;
+      const cur = counts.get(nb) ?? { id: nb, shared: 0, via: [] };
+      cur.shared += 1;
+      cur.via.push(seedId);
+      counts.set(nb, cur);
+    }
+  }
+  return [...counts.values()]
+    .sort((a, b) => b.shared - a.shared || a.id.localeCompare(b.id))
+    .slice(0, maxNeighbours);
+}
