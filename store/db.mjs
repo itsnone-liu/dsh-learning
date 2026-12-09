@@ -432,21 +432,90 @@ export function findNearDuplicate(db, content, { scope, machine_id = null, proje
 }
 
 /** FTS + scope-filtered recall. Returns rows with a match score. */
-export function searchCognition(db, query, { limit = 10, machine_id = null, project = null } = {}) {
+/**
+ * 统一检索入口（§3.4：不同类型共用同一个入口）。
+ *
+ * `statuses` 默认只给 active —— 普通任务不该看到候选/失效认识。
+ * 研究/审计时可以显式放宽，但**调用方必须自己标记状态**，不能把
+ * candidate 当已成立事实用（审阅 §3.3 约束 4）。
+ */
+export function searchCognition(db, query, {
+  limit = 10,
+  machine_id = null,
+  project = null,
+  statuses = ['active'],
+  kinds = null,
+} = {}) {
   const expr = encodeQuery(query);
   if (expr === '') return [];
+  const st = (statuses ?? ['active']).filter(Boolean);
+  if (st.length === 0) return [];
+  const statusSql = st.map(() => '?').join(',');
+  const kindSql = kinds && kinds.length ? ` AND c.kind IN (${kinds.map(() => '?').join(',')})` : '';
   const rows = db
     .prepare(
       `SELECT c.id, c.kind, c.scope, c.machine_id, c.project, c.content, c.status,
               c.confidence, c.last_recalled_at, c.recall_count, bm25(cognition_fts) AS score
          FROM cognition_fts
          JOIN cognition c ON c.rowid = cognition_fts.rowid
-        WHERE cognition_fts MATCH ? AND c.status = 'active'
+        WHERE cognition_fts MATCH ? AND c.status IN (${statusSql})${kindSql}
         ORDER BY score LIMIT ?`,
     )
-    .all(expr, limit * 4);
+    .all(expr, ...st, ...(kinds && kinds.length ? kinds : []), limit * 4);
   const visible = rows.filter((r) => scopeVisible(r, { machine_id, project }));
   return visible.slice(0, limit);
+}
+
+/**
+ * 按 id 取一条认知的完整记录（memory.get 用）。
+ *
+ * 不做作用域过滤 —— 调用方拿到 id 说明它已经见过这条（或来自审计）。
+ * 但**必须把 status/scope 一起返回**，让调用方知道它可不可当事实用。
+ */
+export function getCognition(db, id) {
+  const row = db
+    .prepare(
+      // ⚠️ 没有 boundary 列 —— 认知表里表达"边界/反例"的字段是
+      // counterexamples（重构产出的 boundary 会拼进 content，见 learner/）。
+      `SELECT id, kind, scope, machine_id, project, content, counterexamples,
+              evidence_refs, related, supersedes, status, revision, confidence, origin,
+              created_at, updated_at, last_recalled_at, recall_count, retired_reason,
+              shadow_selected_count, injected_count, used_count, effective_count,
+              last_injected_at, last_used_at
+         FROM cognition WHERE id = ?`,
+    )
+    .get(id);
+  if (!row) return null;
+  let refs = [];
+  try { refs = JSON.parse(row.evidence_refs || '[]'); } catch { refs = []; }
+  return { ...row, evidence_refs: refs };
+}
+
+/**
+ * 一条认知的结构关系邻居（memory.get 的 relations 展开）。
+ *
+ * 只返回**真实存在**的对端节点摘要：关系表里可能有指向已删除/已归档节点的
+ * 悬空边，直接返回裸 id 对模型没有价值。
+ */
+export function cognitionNeighbors(db, id, { limit = 12 } = {}) {
+  const rels = relationsOf(db, id);
+  const out = [];
+  for (const rel of rels.slice(0, limit)) {
+    const otherId = rel.src_id === id ? rel.dst_id : rel.src_id;
+    const other = db
+      .prepare('SELECT id, kind, status, substr(content, 1, 160) AS content FROM cognition WHERE id = ?')
+      .get(otherId);
+    if (!other) continue;   // 悬空边不返回
+    out.push({
+      relation: rel.relation,
+      direction: rel.src_id === id ? 'out' : 'in',
+      weight: rel.weight,
+      basis: rel.basis ?? '',
+      resolved_at: rel.resolved_at ?? null,
+      node: other,
+    });
+  }
+  return out;
 }
 
 /**
