@@ -12,6 +12,39 @@
 
 ---
 
+## 一、试点环境（小白马 = MINGT 上的那个 bot）
+
+### 1.0 关键事实：小白马**不在本机**
+
+实测（2026-12-09）：小白马是飞书 bot `cli_aaa9c8edbaf9dbeb`，
+**桥跑在 Windows 机器 MINGT 上**（`D:\dsh`，Tailscale 100.119.11.123），
+而且那个桥**活着**（2026-12-08 20:48 还在写日志）。
+
+⚠️ **飞书长连接是独占的**——MINGT 自己的启动脚本就写着
+"Two long connections on one Feishu app will kick each other."
+⇒ **不能在本机用小白马的 bot id**，会把 MINGT 的桥踢掉。
+
+⇒ 试点因此落在 **MINGT 上**（用户拍板"小白马可以重建桥"）：
+同机重建桥 ⇒ 不抢 bot 身份 ⇒ 群消息照常。
+
+**MINGT 上已完成的部署**（2026-12-09）：
+- 源码：把生产的 `dsh-feishu/src` 同步过去（补上 MINGT 缺的
+  `voice_in.js` / `shelve.js`）—— 旧的备份在 `D:\dsh\backup\dsh-feishu-src`
+- `dsh-learning`：整目录部署到 `D:\dsh\dsh-learning`（零依赖，1.2M）
+- 记忆库：`D:\dsh\learning\learning.db`（**用 SQLite backup API 做一致性
+  拷贝**——直接 `cp` 一个 WAL 库会得到 0 行数据，这个坑踩过）
+- 三臂 profile：`D:\dsh\home\profiles\pilot-{none,evolve,a1}\`
+- **A1 验收在 MINGT 上 13 项全过**（含模型层规划 `source: model`）
+
+**MINGT 部署的三个坑**：
+1. `cmd /c cd /d D:\x && tar ...` 在 SSH 下**引号/路径会断**
+   ⇒ 用 `powershell -NoProfile -Command "Set-Location ...; tar ..."`。
+2. **PowerShell 5.1 解析 UTF-8 无 BOM 的中文会崩**（MINGT 自己的
+   `start-bridge.ps1` 注释里就写了这条）⇒ `.ps1` 文件必须带 BOM。
+3. 嵌套引号太脆 ⇒ 复杂逻辑写成 `.ps1` 文件传过去跑，不要塞进命令行。
+
+---
+
 ## 一、试点环境（小白马）
 
 ### 1.1 小白马是什么
