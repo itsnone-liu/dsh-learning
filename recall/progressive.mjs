@@ -93,6 +93,8 @@ export async function planRecall(opts) {
     completeFn = complete,
     defaultChars = 600,
     defaultTier = 'warm',
+    maxChars = 4000,
+    minChars = 100,
   } = opts;
 
   const fallback = { tier: defaultTier, chars: defaultChars, why: 'provider unavailable', source: 'fallback' };
@@ -114,7 +116,12 @@ export async function planRecall(opts) {
     const text = typeof out === 'string' ? out : String(out?.text ?? '');
     const parsed = parsePlan(text);
     if (!parsed) return { ...fallback, error: 'unparsable' };
-    return { ...parsed, source: 'model' };
+    // The model's budget request is clamped by the CALLER's ceiling, not just
+    // by the parser's absolute bounds. A model asking for 4000 chars must not
+    // be able to overrule a configured 1000-char injection limit — the model
+    // chooses the *tier* and the *shape*, the operator sets the ceiling.
+    const chars = Math.min(maxChars, Math.max(minChars, parsed.chars));
+    return { ...parsed, chars, source: 'model' };
   } catch (err) {
     return { ...fallback, error: String(err?.message ?? err).slice(0, 160) };
   }

@@ -123,6 +123,27 @@ cog_c9aef33b2fd6 <-> cog_f3740a4ebd93   shared: 55e7b15f-…
 **provider 不可用时降级**到确定性的默认（warm），不抛异常——
 坏的一晚损失召回质量，不影响整轮运行。
 
+**模型选的是"要哪一类记忆"，不是"要哪一层"。**
+这是第二轮复核才想清楚的（见 §3.5）：hot/warm/cold 的区别是**程序**的机制
+（一条行要多努力才能挤进预算），而"具体事实 vs 抽象认知"的区别才是**模型**的判断。
+把两者混为一谈会让模型的选择变成空操作。
+
+**计划必须真的改变分配，否则它只是被记了个日志。**
+被选中的那一族拿到预算的多数份额；被排除的那族不参与。
+实测（真实库，stock-selector-v2 范围）：
+
+| 请求 | 模型选的 | 有计划 | 无计划 |
+|---|---|---|---|
+| "compaction 失败 报错 maxTokens" | cold 800 | **lesson**（只有具体事实） | lesson + 2×insight |
+| "我们应该如何设计压缩策略才不容易踩坑" | archive 800 | **2×insight**（只有抽象） | 2×insight |
+| "SSH 端口 怎么连" | cold 300 | **2×env_fact** | preference + env_fact + 2×insight |
+
+⇒ 排障回合**不再**被抽象认知挤占；设计回合**不再**被琐碎事实挤占。
+
+**计划要的东西没有时，降级而不是沉默。**
+模型要 archive 而 archive 是空的 ⇒ 回落到确定性召回，
+并在结果里标 `planFallback: true`。返回一个空答案是最坏的结果。
+
 ---
 
 ## 三、⚠️ 复核时发现的先存在缺陷
@@ -180,6 +201,58 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 **这一条是最值得记住的**：静默失效比崩溃危险得多。
 崩溃告诉你哪里错了；静默失效让你以为保护在起作用。
 
+### 3.5 计划的层名被当成了字面过滤器（第一轮自己引入）
+
+模型在排障请求上选了 "cold"，但那条匹配的具体事实 tier 是 **warm**
+（它被召回过 4 次，所以它确实是 warm）。按字面 tier 过滤 ⇒ 找到的 "cold" 行**一条都没有**，
+于是回答里出来的是错误的内容。
+
+⇒ 计划必须映射到**族**，不是层：
+- `archive` → 抽象认知
+- `hot`/`warm`/`cold` → **具体事实**（不论它的频次层是什么）
+
+hot/warm/cold 的区别是**程序**的机制；"具体 vs 抽象"的区别才是**模型**的判断。
+把两者混为一谈，计划就成了空操作。
+
+### 3.6 计划没有真的改变分配（第一轮自己引入）
+
+计划只改了**顺序**，没改**预算上限**。实测：对每一个试过的查询，
+"有计划"和"无计划"返回的**行完全相同**——模型的判断被算出来、记进日志、
+然后丢掉。
+
+⇒ 被选中的一族拿到预算的多数份额（3× 权重）；被排除的一族不参与。
+修完后才有了可观测的差别（见 §2.5 的对比表）。
+
+### 3.7 无查询信号时 archive 采样变成噪声注入（第一轮自己引入）
+
+真实库实测（2026-12-09）：**最近 24 小时的 32 个 episode 里有 14 个 objective 是空的**
+（就是字面的 `"?"`）。对这些，BM25 匹配不到任何东西，
+archive 采样于是填满了**整个**结果——层分布变成 **archive 19 / cold 7 / warm 5**。
+
+那不是"保护"，是**注入噪声**：agent 会被塞三条无关的抽象认知，
+而对它真正的任务一个字都没说。
+
+⇒ 采样以"有查询信号"为前提。没有查询，就没有"与之相关"这回事。
+
+修后同一批 episode 的层分布：**warm 8 / hot 8 / cold 5 / archive 15**
+（archive 占比从 61% 降到 42%，且 hot/warm 开始出现）。
+
+### 3.8 计划调用把 nightly 从 132s 拉到 201s
+
+一次计划调用约 **3 秒**（实测）。对 20 个 episode 各问一次 ⇒ +40 秒，
+nightly 从 **132–165s 变成 201s**。而且这些模型调用**和 observe/research 抢同一份配额**。
+
+⇒ 计划是对"本来就work的确定性召回"的质量增强，**采样即可，不必全量**。
+新增 `DSH_LEARNING_PLAN_PER_RUN`（默认 4）。
+确定性的分层**每个 episode 仍然全跑**（它不需要模型）。
+
+### 3.9 模型可以突破运维设的字符上限
+
+模型被允许要 4000 字符，而配置的注入上限是 1000。模型可以绕过运维设的门槛。
+
+⇒ 模型的权限是"选族 + 选形状"，**上限由运维定**。
+`planRecall` 现在接受 `maxChars`/`minChars`，调用方传 `config.recallMaxChars`。
+
 ---
 
 ## 四、当前状态（实测）
@@ -188,7 +261,7 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 
 | 仓库 | 提交 | 测试 |
 |---|---|---|
-| dsh-learning | 见 git log | **147 passed / 0 fail**（原 118 + 新增 29） |
+| dsh-learning | 见 git log | **155 passed / 0 fail**（原 118 + 新增 37） |
 
 ### 4.2 真实库实测
 
@@ -199,6 +272,7 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 | archive 层（抽象） | 3 条 insight |
 | 共现证据图 | 4 条边，涉及 8 条认知 |
 | 参与共现的 active 行 | 15 / 36 |
+| 最近 24h 的空 objective episode | 14 / 32（→ 跳过计划调用） |
 
 ### 4.3 nightly 新增输出
 
@@ -206,12 +280,14 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 "shadowRecall": {
   "candidates": 20,
   "withHits": 20,
-  "plansFromModel": 20,     // 模型的层规划有多少条真的来自 provider
-  "tierMix": { "cold": 12, "archive": 8 }
+  "plansFromModel": 4,        // 计划调用有预算上限（默认 4）
+  "plansSkipped": 12,         // 超出预算 / 查询为空的
+  "tierMix": { "cold": 5, "warm": 8, "hot": 8, "archive": 15 }
 }
 ```
 
 `tierMix` 是"分层真的在起作用"的可观测信号——以前没有任何东西能证明它有效果。
+
 
 ---
 
@@ -219,9 +295,9 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 
 | 项 | 状态 |
 |---|---|
-| **evolve 替换** | **未实施**。分层召回现在只在 dsh-learning 内部（shadow 模式）跑，**没有注入到真实 agent**。这是 A1 剩下的最大一块。 |
-| 真正注入 agent | 未做。需要一个从 dsh-learning 到 agent 的注入通道。 |
-| archive 与模型判断的接缝 | 模型只能选层，不能说"这条值得长期保留"。`modelProtected` 通道已在代码里预留（`respectModelProtected`），但**还没有任何东西写入它**。 |
+| **evolve 替换** | **未实施**。这是 A1 剩下的最大一块。分层召回现在**有了可调用的注入接口**（`cli/recall.mjs`），但**还没有 agent 自动调用它**——agent 侧要把 evolve 的注入换成"调 dsh-learning recall"。 |
+| agent 侧的自动注入 | 未做。接口在（`./bin/dsh-learning recall "<问题>"`），但 dsh-evolve 插件还在按老路注入全量快照。**两边要一起换，只换一边会更糟**（老路继续注入 + 新路也注入 = 双份）。 |
+| archive 与模型判断的接缝 | 模型只能选族，不能说"这条值得长期保留"。`modelProtected` 通道已在代码里预留（`respectModelProtected`），但**还没有任何东西写入它**。 |
 | 张力评测集 | 仍 20 条（4 条真张力）→ 需要 50+，最好盲标 |
 | dsl"围绕主题积累正反两面" | 需要时间积累，不是调阈值 |
 | B 侧 P1（explore 提前退出 / spent_tokens 语义） | 未动 |
@@ -229,6 +305,46 @@ hot/warm 区分是死代码。现在 nightly 每次 shadow recall 后调用它�
 ---
 
 ## 六、给下一个 session 的操作提示
+
+### 6.1 分层召回的注入接口（`cli/recall.mjs`）
+
+**这是 A1 真正可用的入口**——之前分层召回只在 nightly 的 shadow 里跑，
+谁都用不到。现在 agent（或人）直接问：
+
+```bash
+cd /root/dsh-ws/dsh-learning
+
+# 排障问题 → 模型选 cold → 只给具体事实
+./bin/dsh-learning recall "compaction 失败 报错 maxTokens" \
+  --machine 'RainYun-c438TDGn@a12679365b7f' --project stock-selector-v2
+
+# 设计问题 → 模型选 archive → 只给抽象认知
+./bin/dsh-learning recall "我们应该如何设计压缩策略才不容易踩坑" \
+  --machine 'RainYun-c438TDGn@a12679365b7f' --project stock-selector-v2
+
+# 不问模型（确定性分层，或 provider 挂了）
+./bin/dsh-learning recall "..." --no-plan
+
+# 只看模型打算要哪一族
+./bin/dsh-learning recall "SSH 端口" --plan-only
+
+# 机器可读
+./bin/dsh-learning recall "..." --json
+```
+
+实测输出（排障问题）：
+```
+— tier: cold (800 chars) debugging a concrete compaction failure with a
+         specific error code needs cold facts [model]
+— store: hot=0 warm=0 cold=23 archive=3
+
+[cold/lesson] 在 dsh 环境中，compaction 失败不能仅靠增大 maxTokens 解决…
+— 1 rows, 309 chars, tiers {"cold":1}
+```
+同一条查询加 `--no-plan` ⇒ **3 行**（具体事实 + 2 条无关抽象）。
+这就是模型判断带来的差别。
+
+### 6.2 其他
 
 ```bash
 cd /root/dsh-ws/dsh-learning

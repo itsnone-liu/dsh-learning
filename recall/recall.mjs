@@ -179,10 +179,23 @@ export function recall(db, req) {
    * confidence (and recency) enter the candidate set even with no lexical
    * match. They enter with a low relevance score — they do not outrank a real
    * match — but they occupy their reserved budget.
+   *
+   * ⚠️ BUT ONLY WHEN THERE IS A QUERY TO BE RELEVANT TO.
+   *
+   * Measured on the real library (2026-12-09): 14 of the 32 episodes from the
+   * last 24h have an **empty objective** ("?"). For those, BM25 matches
+   * nothing, and archive sampling then filled the ENTIRE result — the tier mix
+   * came out archive 19 / cold 7 / warm 5. That is not "protection", it is
+   * **noise injection**: the agent would be handed three unrelated
+   * abstractions and told nothing about its actual task.
+   *
+   * ⇒ Sampling is gated on there being a real query signal. With no query,
+   * there is nothing for an abstraction to be relevant *to*.
    */
+  const hasQuerySignal = hits.length > 0;
   const archiveRows = visibleWorkingSet.filter((r) => tierNameOf(tierById, r.id) === 'archive');
   const alreadyPicked = new Set(all.map((r) => r.id));
-  const archiveCandidates = archiveRows
+  const archiveCandidates = (hasQuerySignal ? archiveRows : [])
     .filter((r) => !alreadyPicked.has(r.id))
     .sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0)
       || (b.updated_at ?? 0) - (a.updated_at ?? 0))
@@ -230,6 +243,17 @@ export function recall(db, req) {
    * the others, proportionally. Archive keeps a hard floor **only when it has
    * rows** — an empty archive must not hold budget hostage, otherwise a store
    * with no abstractions can never spend more than its non-archive share.
+   *
+   * ⚠️ AND THE MODEL'S PLAN MUST ACTUALLY MOVE THE MONEY.
+   *
+   * Measured (2026-12-09): with the plan in place the *ordering* changed but
+   * the *picks* did not — "with plan" and "without plan" returned the same
+   * rows for every query tried, because the caps were fixed. The model's
+   * judgement was computed, logged, and then **discarded**.
+   *
+   * So when the model names a tier, that tier gets a **majority share** of the
+   * budget. The archive's floor is preserved (it is still protected), but the
+   * plan decides how much MORE it gets, and how much the other tiers keep.
    */
   const tierHas = (t) => (groups[t]?.length ?? 0) > 0;
   const archiveHas = tierHas('archive');
@@ -254,25 +278,87 @@ export function recall(db, req) {
   const weights = order.filter((t) => t !== 'archive' && tierHas(t));
   const weightSum = weights.reduce((sum, t) => sum + budgets[t], 0) || 1;
 
+  /**
+   * The weight of a tier in the non-archive pool.
+   * The planned tier gets a **3× weight** — that is how the model's judgement
+   * becomes a real allocation decision instead of a logged suggestion.
+   */
+  const weightOf = (tier) => {
+    if (tier === 'archive') return 0;
+    const base = budgets[tier] / weightSum;
+    return primary === tier ? base * 3 : base;
+  };
+
+  /**
+   * Does a tier match what the model asked for?
+   *
+   * ⚠️ The plan names a **kind of memory needed**, not a literal filter on the
+   * tier label. Measured (2026-12-09): the model asked for "cold" on a
+   * debugging query, but the matching concrete fact had tier "warm" (it had
+   * been recalled 4 times, so it was legitimately warm) — so a literal tier
+   * match found **nothing** in the requested tier and the answer came back
+   * with the wrong content.
+   *
+   * So the plan maps to a **family**:
+   *   - "archive"  → the abstractions
+   *   - "hot"/"warm"/"cold" → the concrete facts, whatever their frequency tier
+   *
+   * The distinction between hot/warm/cold is the *program's* mechanism (how
+   * hard a row has to work to earn a slot). The distinction between
+   * "concrete facts" and "abstractions" is the *model's* judgement (what kind
+   * of memory this turn needs). Conflating them made the plan a no-op.
+   */
+  const wantsAbstractions = primary === 'archive';
+  const matchesPlan = (tier) => {
+    if (!primary) return true;
+    if (wantsAbstractions) return tier === 'archive';
+    return tier !== 'archive';
+  };
+
   const capFor = (tier) => {
-    if (tier === 'archive') return budgets.archive;
+    if (tier === 'archive') {
+      // The floor, plus a bonus if the model asked for the archive.
+      //
+      // The bonus is deliberately modest (25% of the pool, not 50%): a
+      // debugging request that the model mislabels as "design" must not end up
+      // with the concrete error path pushed out by abstractions.
+      return budgets.archive + (primary === 'archive' ? Math.round(pool * 0.25) : 0);
+    }
     if (!weights.length) return budgets[tier];
-    return Math.round((budgets[tier] / weightSum) * pool) + Math.round(emptyShare / Math.max(1, weights.length));
+    const wSum = weights.reduce((sum, t) => sum + weightOf(t), 0) || 1;
+    const share = Math.round((weightOf(tier) / wSum) * pool);
+    return share + Math.round(emptyShare / Math.max(1, weights.length));
   };
 
   for (const tier of order) {
     const rows = groups[tier] ?? [];
     if (!rows.length) continue;
     const cap = capFor(tier);
+    // The plan expresses a preference for a KIND of memory. When it disagrees
+    // with the tier we are in, that tier's rows are skipped — but only while
+    // there is still something the plan DID ask for left to give.
+    const planWantsThis = matchesPlan(tier);
 
     for (const row of rows) {
       if (picked.length >= limit && tier !== 'archive') break;
+      if (!planWantsThis) {
+        // Skip, but remember that we skipped, so we can fall back below.
+        continue;
+      }
       const line = lineOf(row);
       const cost = line.length + 1;
       if (tier === 'archive') {
-        // Archive may use its reservation plus any budget the other tiers left.
-        const room = budgets.archive + Math.max(0, maxChars - chars - tierChars.archive);
+        // Archive may use its reservation (plus the plan's bonus) AND any
+        // budget the other tiers left over.
+        //
+        // NOTE: must use `cap` (which carries the plan's bonus), not
+        // `budgets.archive` — otherwise the plan's archive bonus is computed
+        // and then ignored, and the archive would swallow the whole budget
+        // (measured: the best-matching concrete fact was dropped in favour of
+        // two abstractions).
+        const room = cap + Math.max(0, maxChars - chars - tierChars.archive);
         if (cost > room) continue;
+        if (chars + cost > maxChars) break;
       } else {
         const room = Math.max(0, cap - tierChars[tier]);
         if (room <= 0) break;
@@ -285,6 +371,21 @@ export function recall(db, req) {
       tierCounts[tier] = (tierCounts[tier] ?? 0) + 1;
       if (picked.length >= limit && tier !== 'archive') break;
     }
+  }
+
+  /**
+   * Fallback: if the plan's preferred family yielded nothing, do not return an
+   * empty answer. A plan that asks for "archive" when the archive is empty
+   * must degrade to the concrete facts, not to silence.
+   */
+  if (!picked.length && primary) {
+    const fallbackOut = recall(db, {
+      ...req,
+      plan: null,
+      useGraph,
+      graphNeighbours,
+    });
+    return { ...fallbackOut, plan, planFallback: true };
   }
 
   return {

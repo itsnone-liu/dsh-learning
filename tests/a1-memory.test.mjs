@@ -7,7 +7,7 @@ import { openStore, insertCognition } from '../store/db.mjs';
 import { recall, markRecalled } from '../recall/recall.mjs';
 import {
   tierOf, assignTiers, applyTierWeights, groupByTier, tierBudgets, tierConfig,
-  DEFAULT_TIER_CONFIG, PROTECTED_KINDS,
+  DEFAULT_TIER_CONFIG, PROTECTED_KINDS, countTiersOf, tierNameOf,
 } from '../recall/tiers.mjs';
 import { parsePlan, PROGRESSIVE_SYSTEM } from '../recall/progressive.mjs';
 import { buildCoEvidenceGraph, expandByGraph, refsOf, momentKey } from '../recall/graph.mjs';
@@ -219,6 +219,52 @@ test('recall: an abstract row survives a budget spent by concrete rows', () => {
   assert.ok(kinds.includes('insight'), `the archive row must not be crowded out: ${JSON.stringify(kinds)}`);
 });
 
+test('recall: with no query signal, the archive is NOT sampled (regression: noise injection)', () => {
+  // Measured on the real library (2026-12-09): 14 of the last 32 episodes had
+  // an empty objective ("?"). BM25 matched nothing, and archive sampling then
+  // filled the WHOLE result — tier mix came out archive 19 / cold 7 / warm 5.
+  // That is not protection, it is injecting unrelated abstractions.
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '一条抽象洞察：每次调用都要先确认模型上下文窗口再谈压缩', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'f1', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: '课件工程路径 /root/ws/courseware', evidence_refs: '[]', confidence: 0.9,
+  });
+  // A query that matches nothing in the store.
+  const out = recall(db, { query: '完全无关的查询内容 zzzz', machine_id: 'm1', limit: 10, maxChars: 1200 });
+  const archivePicks = out.picked.filter((p) => p.tier === 'archive');
+  assert.equal(archivePicks.length, 0, 'no query signal ⇒ no archive sampling');
+});
+
+test('recall: an empty query returns nothing at all', () => {
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '一条抽象洞察 abc', evidence_refs: '[]', confidence: 0.6,
+  });
+  for (const q of ['', '   ', '?']) {
+    const out = recall(db, { query: q, machine_id: 'm1', limit: 5, maxChars: 1000 });
+    assert.equal(out.picked.length, 0, `query ${JSON.stringify(q)} must yield nothing`);
+  }
+});
+
+test('progressive: the operator ceiling overrides the model budget request', () => {
+  // The model chooses the tier and the shape; the operator sets the ceiling.
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'f1', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: '课件工程路径 /root/ws/courseware', evidence_refs: '[]', confidence: 0.9,
+  });
+  const out = recall(db, {
+    query: '课件工程', machine_id: 'm1', limit: 5, maxChars: 300,
+    plan: { tier: 'warm', chars: 99999 },
+  });
+  assert.ok(out.chars <= 300, `chars ${out.chars} exceeded the ceiling`);
+});
+
 test('recall: the model plan decides which tier leads', () => {
   const { db } = fixture();
   addCognition(db, {
@@ -236,6 +282,77 @@ test('recall: the model plan decides which tier leads', () => {
   const first = out.picked[0];
   assert.ok(first, 'something must be picked');
   assert.equal(first.tier, 'archive', 'the planned tier leads');
+});
+
+test('recall: a concrete plan excludes the abstractions (regression: the plan was a no-op)', () => {
+  // Measured on the real library (2026-12-09): "with plan" and "without plan"
+  // returned the SAME rows for every query tried — the model's judgement was
+  // computed, logged, and then discarded, because only the *ordering* changed
+  // and the budget caps were fixed.
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'fact', kind: 'lesson', scope: 'machine', machine_id: 'm1', project: null,
+    content: 'compaction 失败不能仅靠增大 maxTokens 解决', evidence_refs: '[]', confidence: 0.8,
+  });
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '压缩阈值取决于当前活跃模型的上下文窗口', evidence_refs: '[]', confidence: 0.6,
+  });
+  // A debugging request: the model asks for the concrete facts.
+  const debug = recall(db, {
+    query: 'compaction 失败 maxTokens', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'cold', chars: 800 },
+  });
+  const debugKinds = debug.picked.map((p) => p.kind);
+  assert.ok(debugKinds.includes('lesson'), 'the matching concrete fact must be there');
+  assert.ok(!debugKinds.includes('insight'), `a debugging turn must not get abstractions: ${debugKinds}`);
+
+  // A design request: the model asks for the abstractions.
+  const design = recall(db, {
+    query: '压缩 阈值', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'archive', chars: 1200 },
+  });
+  const designKinds = design.picked.map((p) => p.kind);
+  assert.ok(designKinds.includes('insight'), 'the abstractions must be there');
+  assert.ok(!designKinds.includes('lesson'), `a design turn must not get trivia: ${designKinds}`);
+});
+
+test('recall: the plan names a KIND of memory, not a literal tier filter', () => {
+  // Measured (2026-12-09): the model asked for "cold" on a debugging query,
+  // but the matching concrete fact had tier "warm" (it had been recalled 4
+  // times, so it was legitimately warm). A literal tier match then found
+  // NOTHING in the requested tier and the answer came back with the wrong
+  // content. The plan must map to a family: concrete facts vs abstractions.
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'warmfact', kind: 'lesson', scope: 'machine', machine_id: 'm1', project: null,
+    content: 'compaction 失败不能仅靠增大 maxTokens 解决', evidence_refs: '[]', confidence: 0.8,
+  }, { ageDays: 1, recallCount: 4 });
+  addCognition(db, {
+    id: 'ins', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '压缩阈值取决于当前活跃模型的上下文窗口', evidence_refs: '[]', confidence: 0.6,
+  });
+  const out = recall(db, {
+    query: 'compaction 失败 maxTokens', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'cold', chars: 800 },
+  });
+  assert.ok(out.picked.some((p) => p.id === 'warmfact'),
+    'a warm concrete fact must satisfy a request for the concrete kind');
+});
+
+test('recall: a plan that matches nothing falls back instead of returning silence', () => {
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'fact', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: '课件工程路径 /root/ws/courseware', evidence_refs: '[]', confidence: 0.9,
+  });
+  // Ask for the archive when the archive is empty.
+  const out = recall(db, {
+    query: '课件工程', machine_id: 'm1', limit: 5, maxChars: 1200,
+    plan: { tier: 'archive', chars: 1200 },
+  });
+  assert.ok(out.picked.length > 0, 'a plan with nothing behind it must degrade, not go silent');
+  assert.equal(out.planFallback, true);
 });
 
 test('recall: a co-evidence neighbour is pulled in even when BM25 misses it', () => {
@@ -343,4 +460,37 @@ test('capacity: rows are never deleted', () => {
   });
   enforceCapacity(db, { maxRecords: 0, maxChars: 100000, retireIdleDays: 365 });
   assert.equal(db.prepare('SELECT COUNT(*) n FROM cognition').get().n, 1);
+});
+
+// ────────────────────────────── tier helpers ──────────────────────────────
+
+test('tierNameOf reads a tier name from either shape of the map', () => {
+  // The bug that shipped once: assignTiers() returns objects, code compared
+  // them to strings, and the archive protection silently did nothing.
+  const fromObjects = new Map([['a', { tier: 'archive', reasons: [] }]]);
+  const fromStrings = new Map([['a', 'archive']]);
+  assert.equal(tierNameOf(fromObjects, 'a'), 'archive');
+  assert.equal(tierNameOf(fromStrings, 'a'), 'archive');
+  assert.equal(tierNameOf(new Map(), 'missing'), 'cold');
+  assert.equal(tierNameOf(null, 'missing'), 'cold');
+});
+
+test('countTiersOf reports the tier population of a scope', () => {
+  const { db } = fixture();
+  addCognition(db, {
+    id: 'f1', kind: 'env_fact', scope: 'machine', machine_id: 'm1', project: null,
+    content: '普通事实 def', evidence_refs: '[]', confidence: 0.9,
+  });
+  addCognition(db, {
+    id: 'i1', kind: 'insight', scope: 'machine', machine_id: 'm1', project: null,
+    content: '抽象洞察 abc', evidence_refs: '[]', confidence: 0.6,
+  });
+  addCognition(db, {
+    id: 'other', kind: 'env_fact', scope: 'machine', machine_id: 'm2', project: null,
+    content: '别的机器的事实', evidence_refs: '[]', confidence: 0.9,
+  });
+  const counts = countTiersOf(db, { machine_id: 'm1' });
+  assert.equal(counts.archive, 1);
+  assert.equal(counts.cold, 1);
+  assert.equal(counts.hot + counts.warm, 0);
 });

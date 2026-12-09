@@ -170,6 +170,38 @@ export function assignTiers(rows, cfg = DEFAULT_TIER_CONFIG, now = Date.now(), m
 }
 
 /**
+ * Count how many rows each tier holds in a scope.
+ *
+ * The model needs this to pick a tier that is worth asking for — asking for
+ * "archive" when the archive is empty wastes a turn on nothing.
+ *
+ * @param {object} db
+ * @param {object} opts - {machine_id, project}
+ * @param {object} [cfg]
+ * @param {number} [now]
+ * @returns {{hot:number,warm:number,cold:number,archive:number}}
+ */
+export function countTiersOf(db, { machine_id = null, project = null } = {}, cfg = DEFAULT_TIER_CONFIG, now = Date.now()) {
+  const rows = db.prepare(
+    `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
+            confidence, last_recalled_at, recall_count, created_at, updated_at
+       FROM cognition WHERE status = 'active'`,
+  ).all();
+  const visible = rows.filter((r) => {
+    if (r.scope === 'user') return true;
+    if (r.scope === 'machine') return r.machine_id === machine_id;
+    if (r.scope === 'project') {
+      return r.machine_id === machine_id && (r.project === project || r.project === '*');
+    }
+    return false;
+  });
+  const tiers = assignTiers(visible, cfg, now);
+  const out = { hot: 0, warm: 0, cold: 0, archive: 0 };
+  for (const v of tiers.values()) out[v.tier] = (out[v.tier] ?? 0) + 1;
+  return out;
+}
+
+/**
  * Read a tier NAME out of a tier map.
  *
  * The map produced by `assignTiers` holds `{tier, reasons}` objects, but code

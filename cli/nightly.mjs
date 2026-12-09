@@ -10,14 +10,14 @@
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
-import { openStore, ensureEpisodeIndex, backfillLearnState, scopeVisible } from '../store/db.mjs';
+import { openStore, ensureEpisodeIndex, backfillLearnState } from '../store/db.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
 import { runResearch, researchSeed } from '../learner/research.mjs';
 import { proposeTopicGroups, buildTopicSeed } from '../learner/topics.mjs';
 import { enforceCapacity, reevaluateCandidates } from '../learner/curate.mjs';
 import { recall, logShadow, markRecalled, planTieredRecall } from '../recall/recall.mjs';
-import { assignTiers } from '../recall/tiers.mjs';
+import { countTiersOf } from '../recall/tiers.mjs';
 import { memoryHealth } from '../lib/memory-health.mjs';
 import { existsSync } from 'node:fs';
 
@@ -35,24 +35,6 @@ if (isPaused()) {
 }
 
 const db = openStore(config.dbPath);
-
-/**
- * How many rows each tier currently holds in this scope — the model needs this
- * to pick a tier that is worth asking for (asking for "archive" when the
- * archive is empty is a wasted turn).
- */
-function countTiers(db, machine_id, project) {
-  const rows = db.prepare(
-    `SELECT id, kind, scope, machine_id, project, content, evidence_refs, status,
-            confidence, last_recalled_at, recall_count, created_at, updated_at
-       FROM cognition WHERE status = 'active'`,
-  ).all();
-  const visible = rows.filter((r) => scopeVisible(r, { machine_id, project }));
-  const tiers = assignTiers(visible, {});
-  const out = {};
-  for (const v of tiers.values()) out[v.tier] = (out[v.tier] ?? 0) + 1;
-  return out;
-}
 
 const roots = [config.sessionsRoot, config.archiveRoot, ...config.extraSessionRoots]
   .filter((r) => r && existsSync(r));
@@ -104,34 +86,61 @@ const collect = collects.reduce((acc, c) => ({
  *   3. The char budget follows the plan (the model says how much it deserves).
  */
 const shadowBudget = Number(process.env.DSH_LEARNING_SHADOW_PER_RUN || 20);
+/**
+ * How many of tonight's episodes get a **model** tier plan.
+ *
+ * Measured (2026-12-09): one plan call is ~3s of wall clock and one model
+ * call. Asking for 20 of them pushed the nightly from **132s to 201s** — a
+ * 50% regression in total runtime, and the model calls are NOT free money:
+ * they compete with the observe and research stages for the same quota.
+ *
+ * The plan is a *quality* refinement on top of a working deterministic
+ * recall, so it only needs to be sampled, not applied everywhere. The
+ * deterministic tiering (which needs no model) still runs on every episode.
+ */
+const planBudget = Number(process.env.DSH_LEARNING_PLAN_PER_RUN || 4);
 const recent = db
   .prepare('SELECT episode_id, objective, machine_id, project FROM episode WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?')
   .all(Date.now() - 86_400_000, shadowBudget);
 let shadowLogged = 0;
 let plansUsed = 0;
+let plansSkipped = 0;
 let tierMix = {};
 for (const ep of recent) {
-  // The model picks the tier and the budget for THIS request. One call per
-  // episode is bounded by shadowBudget, and the whole thing is off if the
-  // provider is down (planRecall never throws — it returns a fallback).
-  const tierCounts = countTiers(db, ep.machine_id, ep.project);
-  const plan = await planTieredRecall({
-    query: ep.objective ?? '',
-    tierCounts,
-    config,
-    defaultChars: config.recallMaxChars,
-  });
-  if (plan.source === 'model') plansUsed += 1;
+  const objective = String(ep.objective ?? '').trim();
+  // 2026-12-09: 14 of the last 32 episodes had an empty objective ("?").
+  // Asking the model to plan a recall for an empty query is pure waste
+  // (and it answers "warm" for every one of them anyway). Skip them.
+  const hasQuery = objective.length > 0 && objective !== '?';
+
+  // The model picks the tier and the budget for THIS request — but only for a
+  // bounded number of episodes, and only when there is a real query.
+  let plan = null;
+  if (hasQuery && plansUsed < planBudget) {
+    const tierCounts = countTiersOf(db, { machine_id: ep.machine_id, project: ep.project });
+    plan = await planTieredRecall({
+      query: objective,
+      tierCounts,
+      config,
+      defaultChars: config.recallMaxChars,
+      // The operator's ceiling wins: the model picks the tier and the shape,
+      // not how much context it is allowed to consume.
+      maxChars: config.recallMaxChars,
+    });
+    if (plan.source === 'model') plansUsed += 1;
+  } else if (hasQuery) {
+    plansSkipped += 1;
+  }
 
   const out = recall(db, {
-    query: ep.objective ?? '',
+    query: objective,
     machine_id: ep.machine_id,
     project: ep.project,
     limit: config.recallTokens,
-    maxChars: plan.chars || config.recallMaxChars,
+    maxChars: plan?.chars || config.recallMaxChars,
     plan,
   });
-  logShadow(db, { query: ep.objective ?? '', picked: out.picked, chars: out.chars, plan });
+  logShadow(db, { query: objective, picked: out.picked, chars: out.chars, plan });
   // Count the use — this is what gives the tiering its frequency signal.
   if (out.picked.length) {
     markRecalled(db, out.picked.map((p) => p.id));
@@ -219,6 +228,9 @@ const summary = {
     // How many of the model's tier plans actually came from the provider
     // (the rest fell back to the deterministic default).
     plansFromModel: plansUsed,
+    // Episodes that got NO model plan: either the query was empty (there is
+    // nothing for the model to judge) or the plan budget was spent.
+    plansSkipped,
     // Which tiers the picks actually came from — the observable signal that
     // the tiering is doing something.
     tierMix,
