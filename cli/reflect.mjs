@@ -29,6 +29,9 @@ import { config } from '../config.mjs';
 import { openStore, getMeta, setMeta, recordStage } from '../store/db.mjs';
 import { runReflection } from '../learner/reflect.mjs';
 import { listTrail } from '../store/db.mjs';
+import {
+  recordOpportunity, listOpportunities, updateOpportunityStatus, opportunityCounts,
+} from '../store/opportunity.mjs';
 
 // ⚠️ `name` 是**不带** `--` 的裸名（'status'），这里才加前缀。
 //
@@ -39,6 +42,40 @@ const has = (name) => process.argv.includes(`--${name}`);
 const force = has('force');
 const dryRun = has('dry-run');
 const statusOnly = has('status');
+
+/** 取 flag 的值。下一个 token 是 flag 或不存在 ⇒ 返回 fallback。 */
+function arg(name, fallback = null) {
+  const i = process.argv.indexOf(`--${name}`);
+  if (i === -1) return fallback;
+  const v = process.argv[i + 1];
+  return v === undefined || v.startsWith('--') ? true : v;
+}
+
+/**
+ * 位置参数解析：跳过吃值的 flag 及其值。
+ *
+ * ⚠️ 与 memory.mjs 同款坑：不能简单 `filter(a => !a.startsWith('--'))`，
+ * 那样会把 flag 的**值**也当成位置参数。
+ */
+const VALUE_FLAGS = new Set([
+  'type', 'summary', 'project', 'stage', 'evidence', 'limit', 'scope', 'status',
+]);
+const positionals = [];
+{
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (tok.startsWith('--')) {
+      const name = tok.slice(2);
+      if (!name.includes('=') && VALUE_FLAGS.has(name)) i += 1;
+      continue;
+    }
+    positionals.push(tok);
+  }
+}
+
+/** 子命令：opp（记录/列出反思机会）。 */
+const cmd = positionals[0] ?? 'run';
 
 /** 间隔用的 meta key。 */
 const LAST_AT_KEY = 'reflect_last_at';
@@ -51,6 +88,66 @@ function fail(message, code = 2) {
 }
 
 try {
+  // ── opp 子命令：反思机会事件（方案 §6.3）─────────────────────────
+  if (cmd === 'opp') {
+    const sub = positionals[1] ?? 'list';
+    if (sub === 'add') {
+      const type = String(arg('type', '') ?? '').trim();
+      const summary = String(arg('summary', '') ?? '').trim();
+      const projectId = arg('project', null);
+      const stage = arg('stage', null);
+      const evidenceRaw = arg('evidence', '');
+      const evidence = typeof evidenceRaw === 'string'
+        ? evidenceRaw.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+        : [];
+      try {
+        const res = recordOpportunity(db, {
+          type,
+          summary,
+          project_id: typeof projectId === 'string' ? projectId : null,
+          task_or_stage_id: typeof stage === 'string' ? stage : null,
+          evidence_refs: evidence,
+          agent_scope: String(arg('scope', 'user') ?? 'user'),
+        });
+        console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+        process.exit(0);
+      } catch (error) {
+        fail(error?.message ?? String(error));
+      }
+    }
+    if (sub === 'list') {
+      const limit = Math.max(1, Math.min(50, Number(arg('limit', 10))));
+      const rows = listOpportunities(db, { limit });
+      console.log(JSON.stringify({
+        ok: true,
+        total: rows.length,
+        counts: opportunityCounts(db),
+        items: rows.map((r) => ({
+          id: r.id,
+          type: r.type,
+          summary: r.summary,
+          project_id: r.project_id,
+          task_or_stage_id: r.task_or_stage_id,
+          status: r.status,
+          evidence_refs: r.evidence_refs,
+          count: r.count,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        })),
+      }, null, 2));
+      process.exit(0);
+    }
+    if (sub === 'done') {
+      const id = String(positionals[2] ?? '').trim();
+      const status = String(arg('status', 'reviewed') ?? 'reviewed');
+      const res = updateOpportunityStatus(db, id, status);
+      if (res.action === 'not_found') fail(`没有这个 id 的机会: ${id}`, 3);
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      process.exit(0);
+    }
+    fail('用法: reflect.mjs opp add|list|done');
+  }
+
   const lastAt = Number(getMeta(db, LAST_AT_KEY, '0'));
   const intervalMs = config.reflectionIntervalDays * 86_400_000;
   const dueAt = lastAt + intervalMs;
@@ -81,7 +178,16 @@ try {
     process.exit(0);
   }
 
-  if (!due && !dryRun) {
+  // 有**待处理的反思机会**时，它优先于周期回顾。
+  //
+  // 为什么：机会事件说的是"什么值得回顾"（项目刚完成、遇到瓶颈），
+  // 而周期回顾是泛泛的"回顾一下"。材料最鲜鲜的时候不该等到下周。
+  //
+  // ⚠️ 但机会**不保证**触发反思 —— 还要看是否到期（见下）。
+  const opportunities = listOpportunities(db, { limit: 5 });
+  const opportunity = opportunities[0] ?? null;
+
+  if (!due && !opportunity && !dryRun) {
     console.log(JSON.stringify({
       ok: true,
       skipped: true,
@@ -89,11 +195,12 @@ try {
       last_at: new Date(lastAt).toISOString(),
       next_at: new Date(dueAt).toISOString(),
       interval_days: config.reflectionIntervalDays,
+      pending_opportunities: opportunities.length,
     }, null, 2));
     process.exit(0);
   }
 
-  const stats = await runReflection(db, config, { dryRun });
+  const stats = await runReflection(db, config, { dryRun, opportunity });
 
   // 只在**真的跑了**（不是跳过、不是失败）时推进间隔。
   //
@@ -102,12 +209,24 @@ try {
   const completed = stats.outcome && !['error', 'parse_error', 'provider_blocked', 'skipped'].includes(stats.outcome);
   if (completed && !dryRun) {
     setMeta(db, LAST_AT_KEY, Date.now());
+    // 用掉的那个机会标记为已处理（避免下次重复提交给模型）。
+    //
+    // ⚠️ "已处理"不等于"有产出" —— sufficient 也是完整结果，
+    // 那个机会照样被消化掉了（否则它会一直排队）。
+    if (opportunity) {
+      try {
+        updateOpportunityStatus(db, opportunity.id, 'reviewed');
+      } catch { /* 状态更新失败不影响反思结果 */ }
+    }
   }
 
   console.log(JSON.stringify({
     ok: stats.error ? false : true,
     dryRun,
     completed,
+    opportunity: opportunity
+      ? { id: opportunity.id, type: opportunity.type, summary: opportunity.summary }
+      : null,
     outcome: stats.outcome,
     action: stats.action,
     cognition_id: stats.cognition_id,

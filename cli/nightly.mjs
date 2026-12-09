@@ -12,6 +12,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
 import { openStore, ensureEpisodeIndex, backfillLearnState, noteCounts, getMeta, setMeta } from '../store/db.mjs';
 import { runReflection } from '../learner/reflect.mjs';
+import { listOpportunities, updateOpportunityStatus, opportunityCounts } from '../store/opportunity.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
 import { runResearch, researchSeed } from '../learner/research.mjs';
@@ -207,18 +208,24 @@ const notes = {
  * 间隔由 `meta` 表的 `reflect_last_at` 控制（默认每周一次）。
  * 失败（provider 故障 / 解析失败）**不推进间隔** —— 下次还会再试。
  */
-const reflection = { ran: false, skipped: null, outcome: null };
+const reflection = { ran: false, skipped: null, outcome: null, opportunityCounts: [] };
 {
   const lastAt = Number(getMeta(db, REFLECT_LAST_AT_KEY, '0'));
   const intervalMs = config.reflectionIntervalDays * 86_400_000;
+  // 有待处理的**反思机会**时优先用它 —— 项目刚完成/遇到瓶颈，
+  // 材料最新鲜的时候不该等到下周（方案 §6.3）。
+  const opportunities = listOpportunities(db, { limit: 5 });
+  const opportunity = opportunities[0] ?? null;
   const due = lastAt === 0 || Date.now() >= lastAt + intervalMs;
+  reflection.pending_opportunities = opportunities.length;
+  reflection.opportunityCounts = opportunityCounts(db);
   if (!config.reflectionEnabled) {
     reflection.skipped = 'disabled';
-  } else if (!due) {
+  } else if (!due && !opportunity) {
     reflection.skipped = 'not_due';
     reflection.next_at = lastAt + intervalMs;
   } else {
-    const stats = await runReflection(db, config);
+    const stats = await runReflection(db, config, { opportunity });
     reflection.ran = true;
     reflection.outcome = stats.outcome;
     reflection.action = stats.action ?? null;
@@ -227,6 +234,9 @@ const reflection = { ran: false, skipped: null, outcome: null };
     reflection.error = stats.error ?? null;
     reflection.provider = stats.provider;
     reflection.degraded = stats.degraded;
+    reflection.opportunity = opportunity
+      ? { id: opportunity.id, type: opportunity.type }
+      : null;
     // 只在**真的完成了一次反思**时推进间隔。
     // 失败不推进 ⇒ 下次再试；"不需要改变"推进 ⇒ 它是一次完整的反思。
     const completed = stats.outcome
@@ -234,10 +244,15 @@ const reflection = { ran: false, skipped: null, outcome: null };
     if (completed) {
       setMeta(db, REFLECT_LAST_AT_KEY, Date.now());
       reflection.next_at = Date.now() + intervalMs;
+      // 用掉的那个机会标记为已处理（避免每晚重复提交同一件事）。
+      if (opportunity) {
+        try { updateOpportunityStatus(db, opportunity.id, 'reviewed'); } catch { /* 尽力而为 */ }
+      }
     }
     console.log(
       `[dsh-learning] reflection outcome=${stats.outcome ?? 'none'} ` +
-      `action=${stats.action ?? 'none'} error=${stats.error ?? 'none'}`,
+      `action=${stats.action ?? 'none'} error=${stats.error ?? 'none'} ` +
+      `opportunity=${opportunity?.id ?? 'none'}`,
     );
   }
 }

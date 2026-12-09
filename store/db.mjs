@@ -338,6 +338,33 @@ CREATE TABLE IF NOT EXISTS cognition_note (
 );
 CREATE INDEX IF NOT EXISTS idx_note_scope ON cognition_note(machine_id, project, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_note_status ON cognition_note(status, created_at DESC);
+
+-- 2026-12-10：反思机会事件（方案 §6.3 的最小事件契约）。
+--
+-- 事件 = **反思的机会**，不是反思本身。方案 §6.1："事件提供反思机会，
+-- 而非强制重构。"
+--
+-- 合并规则（§6.3）："同一阶段、同一瓶颈的重复通知应合并；只有新的实践、
+-- 结果或认知材料出现时才重新考虑。不要将未变化的难题每天重复提交给模型。"
+-- ⇒ id 由 (项目, 阶段/任务, 类型) 决定；内容指纹变了才算"有新材料"。
+CREATE TABLE IF NOT EXISTS reflection_opportunity (
+  id              TEXT PRIMARY KEY,
+  agent_scope     TEXT NOT NULL DEFAULT 'user',
+  project_id      TEXT,
+  task_or_stage_id TEXT,
+  type            TEXT NOT NULL,
+  summary         TEXT NOT NULL,
+  evidence_refs   TEXT NOT NULL DEFAULT '[]',
+  -- 内容指纹：摘要 + 证据引用。变了 = 有了新实践/结果/材料。
+  digest          TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending',
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  -- 重复通知的次数（合并后只加强计数，不重复提交给模型）。
+  count           INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_opp_status ON reflection_opportunity(status, updated_at ASC);
+CREATE INDEX IF NOT EXISTS idx_opp_project ON reflection_opportunity(project_id, type);
 `;
 
 export function openStore(dbPath, { readonly = false } = {}) {

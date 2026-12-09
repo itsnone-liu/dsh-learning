@@ -74,6 +74,9 @@ export const REFLECTION_PROMPT = `你是一个在长期工作中积累了大量�
 
 # 一、现实材料
 
+## 本次反思的触发事件（如果有，说明这次回顾的焦点）
+{opportunity}
+
 ## 实践经历（反复遇到的问题、成功与失败）
 {experiences}
 
@@ -366,7 +369,20 @@ function insertNoteClue(db, { question, content, related_refs, machine_id, proje
 export async function runReflection(db, cfg, opts = {}) {
   const dryRun = opts.dryRun === true;
   const completeFn = opts.completeFn ?? complete;
+  const opportunity = opts.opportunity ?? null;
   const facts = gatherFacts(db);
+  // 机会事件（方案 §6.3）提供**这次反思的焦点**：它说的是"什么值得回顾"，
+  // 而不是泛泛地"回顾一下"。所以它进材料的第一位。
+  if (opportunity) {
+    facts.opportunity = {
+      id: opportunity.id,
+      type: opportunity.type,
+      summary: String(opportunity.summary ?? '').slice(0, 400),
+      project: opportunity.project_id ?? null,
+      stage: opportunity.task_or_stage_id ?? null,
+      evidence_refs: (opportunity.evidence_refs ?? []).slice(0, 8),
+    };
+  }
 
   const llmCfg = cfg.llm ?? cfg;
   const { cfg: useCfg, provider, degraded, reason } = withProvider(llmCfg, 'reflect');
@@ -468,6 +484,9 @@ export function buildReflectionPrompt(facts) {
     return items.slice(0, limit).map((x) => '- ' + JSON.stringify(x)).join('\n');
   };
   return REFLECTION_PROMPT
+    .replace('{opportunity}', facts.opportunity
+      ? `- ${JSON.stringify(facts.opportunity)}`
+      : '（无 —— 这是低频周期回顾，没有特定触发事件）')
     .replace('{experiences}', fmt(facts.experiences))
     .replace('{cognitions}', fmt(facts.cognitions))
     .replace('{troubles}', fmt(facts.troubles))
