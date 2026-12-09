@@ -194,6 +194,60 @@ session.append(type, data, {
 
 ---
 
+## 二·六、A 方案实测：让 MINGT 从自己的历史里学（结果：学不出来）
+
+用户选 B 验证机制之后，接着做 A（正经路）：让 MINGT 跑 collect + observe + research，
+从**自己的**历史会话学，产出 `origin='induction'` 的记忆。
+
+**结果：MINGT 一条自己的记忆都没学出来。**
+
+| 步骤 | 结果 |
+|---|---|
+| `collect` | ✅ 3 个会话入库 → **126 个 episode**（其中 124 个来自那个 5.4MB 长会话） |
+| `observe`（逐 episode，20 条） | ❌ 全部 `none`，`parseRejected 25` |
+| `observeSessions`（nightly 的会话路径） | ❌ `stopped: call_budget`（20 次调用打满），`inserted: 0` |
+| `research`（6 个种子） | ⚠️ 产出 3 条 `NEW_COGMENT` —— 但全是**服务器上的 Linux 事实**（`/root/dsh-ws/llm-balance-monitor`），不是 MINGT 的 |
+| 最终 MINGT 记忆 | **6 条，全是人工录入（`origin='external'`），`induction` = 0** |
+
+### 为什么学不出来（三条都已核实）
+
+**① MINGT 的历史材料太薄、太一次性**
+看它那 124 个 episode 的内容：
+
+```
+"在?"                                  → "在的！有什么可以帮你的吗"
+"查看局域网内的所有设备"                → 扫描结果清单
+"做各设备的网络安全检查"                → 安全检查报告
+"在?"                                  → FAILED: RATE_LIMIT (5小时限额)
+```
+
+前两类是**一次性任务的输出**，不是可复用的知识（观察器判 `none` 是对的）；
+第三类是**限流失败**，学出来也只是一条"模型会被限流"。没有"下次怎么做更好"。
+
+**② observeSessions 的预算被服务器的积压吃掉了**
+从服务器复制的库里带着 **3737 个未观察的 RainYun episode**。观察器按
+`started_at ASC` 取最老的 ⇒ 前 20 次调用全花在**服务器几个月前的老 episode** 上，
+`call_budget` 打满，MINGT 的一个都没轮到。
+
+⇒ 我把非 MINGT 的 unobserved 标成已观察（这是在**试点副本**上做的，
+服务器库仍是源头）—— 这样 MINGT 的学习不会被别人的积压饿死。
+**这本身也是个发现**：一个库混多台机器时，"学习预算"会被机器间不均等地消耗。
+
+**③ research 的种子来自服务器的 open sample**
+所以它研究的是 `/root/dsh-ws/llm-balance-monitor`，产出 Linux 事实。
+对 MINGT **不仅无用，还有害**（Windows 上不存在那个路径）。
+
+### 结论
+
+**这不是缺陷，是"从经验里学习"这件事的性质**：MINGT 经验太少（用户自己也说
+"小白马使用量不大，记忆经验有限"）。106 个 episode 还留着未观察，后面几晚的
+nightly 会继续消化，但**内容质量才是瓶颈**，不是预算。
+
+⇒ **A 方案要等 MINGT 被真正使用一段时间才有意义。** 今天能做的是 B（人工录入）
++ 机制验证，这已经做完了（§2.5）。
+
+---
+
 ## 三、轻量版盲标相关性评测
 
 ### 3.1 形态
