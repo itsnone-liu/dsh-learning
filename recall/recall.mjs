@@ -441,13 +441,39 @@ export function recall(db, req) {
     return share + emptyBonus;
   };
 
+  /**
+   * ⚠️ 2026-12-10（自查发现，真实库实测）：
+   *
+   * **原来的 `if (picked.length >= limit) break` 让低层根本没被扫描。**
+   *
+   * 现象（处暑真实库，547 条 active）：
+   *   目标那条（相关性 0.725，cold 层）的 `tierAdjusted` = **0.406，全场最高**，
+   *   却排在选中的三条（hot 0.026 / hot 0.001 / warm 0.090）**之后**。
+   *
+   * 原因：选中是**按层遍历**（hot → warm → cold → archive），每层先到先得。
+   *   hot/warm 在 cold 之前就把 limit 占满了 ⇒ cold 层的行**一次都没被看过**。
+   *
+   * ⚠️ 这与设计意图**矛盾**：
+   *   `tiers.mjs` 写着 "Cold rows need this much extra relevance to beat a
+   *   warm/hot row — **but it is not vetoed**"。
+   *   实现里 cold **根本没有胜出的机会** —— 那是**否决**，不是"要更相关"。
+   *
+   * ⇒ 修法：**先扫完所有层收集候选，再统一按 tierAdjusted 排序，最后取 limit**。
+   *   分层预算（每层能花多少字符）**保留** —— 它仍然决定"每层最多注入多少"，
+   *   但不再决定"谁能进入竞争"。
+   *
+   *   具体做法：把 `limit` 的检查从"遍历时"移到"排序后"，
+   *   并在每层内保留**层预算上限**（层预算满了才停这一层）。
+   */
+  const injected = [];
+
   for (const tier of order) {
     const rows = groups[tier] ?? [];
     if (!rows.length) continue;
     const cap = capFor(tier);
+    let tierSpend = 0;
 
     for (const row of rows) {
-      if (picked.length >= limit && tier !== 'archive') break;
       // 抽象记忆的注入门槛（审阅）：必须与当前任务相关。
       if (!mayInject(tier, row)) continue;
       const line = lineOf(row);
@@ -465,17 +491,57 @@ export function recall(db, req) {
         if (cost > room) continue;
         if (chars + cost > effectiveMaxChars) break;
       } else {
-        const room = Math.max(0, cap - tierChars[tier]);
+        // 非 archive 层：**层预算**决定这一层最多能收多少。
+        //
+        // ⚠️ 注意：这里**不再**用全局 limit 提前 break ——
+        //   否则 hot/warm 会把名额占满，cold/archive 根本没机会被比较。
+        //   全局 limit 在**所有层扫完后**统一生效（见下面的排序+截断）。
+        const room = Math.max(0, cap - tierSpend);
         if (room <= 0) break;
         if (cost > room) continue;
-        if (chars + cost > nonArchiveBudget) break;
+        tierSpend += cost;
+        if (tierSpend + cost > nonArchiveBudget && tier !== 'archive') {
+          // 超出非 archive 总预算 ⇒ 这一层到此为止（但别的层还有自己的份额）
+          if (tierSpend >= nonArchiveBudget) break;
+        }
       }
-      picked.push({ ...row, line });
-      chars += cost;
-      tierChars[tier] += cost;
-      tierCounts[tier] = (tierCounts[tier] ?? 0) + 1;
-      if (picked.length >= limit && tier !== 'archive') break;
+      injected.push({ ...row, line, _cost: cost, _tierSpend: tierSpend });
     }
+  }
+
+  // ── 统一排序 + 截断 ──────────────────────────────────────────
+  //
+  // 分层预算仍然有效（每层收了 cap 那么多），但**谁能进最终名单**由
+  // `tierAdjusted` 决定 —— 这才是"cold 需要更相关才能胜出，但不是一票否决"。
+  //
+  // ⚠️ **模型规划的 tier 有优先权**（`primary`）。
+  //   模型明确说"这次要 archive"时，archive 应**领衔** ——
+  //   那是它对当前任务的判断，不该被一条冷记忆的相关性覆盖。
+  //   （这与"cold 不被一票否决"不冲突：规划优先是**另一条**规则。）
+  const ordered = injected
+    .slice()
+    .sort((a, b) => {
+      if (primary) {
+        const ap = a.tier === primary ? 1 : 0;
+        const bp = b.tier === primary ? 1 : 0;
+        if (ap !== bp) return bp - ap;   // 规划的层在前
+      }
+      return (b.tierAdjusted ?? 0) - (a.tierAdjusted ?? 0);
+    });
+
+  for (const row of ordered) {
+    if (picked.length >= limit) break;
+    const cost = row._cost;
+    if (row.tier === 'archive') {
+      if (chars + cost > effectiveMaxChars) continue;
+    } else {
+      if (chars + cost > nonArchiveBudget) continue;
+    }
+    const { _cost, _tierSpend, ...rest } = row;
+    picked.push(rest);
+    chars += cost;
+    tierChars[row.tier] = (tierChars[row.tier] ?? 0) + cost;
+    tierCounts[row.tier] = (tierCounts[row.tier] ?? 0) + 1;
   }
 
   /**
