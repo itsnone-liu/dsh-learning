@@ -466,6 +466,18 @@ export async function runReflection(db, cfg, opts = {}) {
   // **不新建经验收集机制**。
   const machine_id = opts.machine_id ?? null;
   const project = opts.project ?? null;
+  // ⚠️ 2026-12-10（用户评审第 6 条）：**归属项目**与**取材范围**是两件事。
+  //
+  // 原来 nightly 只传 machine_id ⇒ `project` = null ⇒
+  //   - 材料按 `focusProjects`（机会事件指定的焦点项目）来选 ✔
+  //   - 但产出的**认知落成 machine 级**（`scope = project ? 'project' : 'machine'`）
+  // ⇒ **材料归属与认知归属不一致**：为 A 项目回顾出来的认识，跑到了全局。
+  //
+  // ⇒ 归属项目 = 有焦点项目时用它，否则用 opts.project。
+  //    ⚠️ 注意**不改** `project`（它限定取材范围），单开一个变量给写入用 ——
+  //    否则会同时改变材料选取（那是有意设计的 focusProjects 机制）。
+  const owningProject = opts.owningProject
+    ?? (focusProjects[0] ?? project ?? null);
   const loaded = loadExperiences(db, {
     machine_id,
     project,
@@ -600,7 +612,8 @@ export async function runReflection(db, cfg, opts = {}) {
   if (!dryRun) {
     const persisted = persistReflection(db, reflection, {
       machine_id: opts.machine_id ?? null,
-      project: opts.project ?? null,
+      // ⚠️ 归属项目 —— 见上面 owningProject 的说明。
+      project: owningProject,
     });
     stats.cognition_id = persisted.cognition_id;
     stats.note_id = persisted.note_id;
@@ -624,7 +637,9 @@ export async function runReflection(db, cfg, opts = {}) {
       facts,
       reflection,
       machine_id: opts.machine_id ?? null,
-      project: opts.project ?? null,
+      project: owningProject,
+      // ⚠️ 线索 id —— 研究成功后要把这条线索标记为 merged（见下面）。
+      clueId: stats.note_id ?? null,
       completeFn: opts.reconstructCompleteFn,
     });
   }
@@ -684,8 +699,10 @@ export function buildReflectionPrompt(facts) {
  * @returns {Promise<object>} 研究循环的统计 + 提案
  */
 export async function runReconstructionResearch(db, cfg, {
-  facts, reflection, machine_id = null, project = null, completeFn = null,
+  facts, reflection, machine_id = null, project = null, clueId = null, completeFn = null,
 } = {}) {
+  // ⚠️ `project` 在这里已经是**归属项目**（调用方 runReflection 传的是
+  //    owningProject：焦点项目优先）。不要再从 opts 另算。
   const { researchReconstruction, persistFramework, validateProposal } = await import('./reconstruct.mjs');
   const stats = {
     ran: false, provider: null, degraded: false, calls: 0, toolCalls: 0,
@@ -771,6 +788,21 @@ export async function runReconstructionResearch(db, cfg, {
     ].slice(0, 12),
   });
   stats.cognition_id = persisted.id ?? null;
+
+  // ⚠️ 2026-12-10（用户评审第 6 条第二点）：**线索与研究产出要关联**。
+  //
+  // 重构路径先存了一条线索（"要检验的新问题"），研究成功后产出了框架 ——
+  // 但那条线索一直停在 `pending` ⇒ 之后的普通 Researcher 会**重复研究同一个问题**。
+  //
+  // 普通 research 路径早就做了（learner/research.mjs: `updateNoteStatus(..., 'merged',
+  // { merged_into: res.cognition_id })`），重构路径漏了。
+  //
+  // ⇒ 这里补上：研究成功 ⇒ 线索标记 merged + merged_into 指向框架。
+  if (clueId && stats.cognition_id) {
+    try {
+      updateNoteStatus(db, clueId, 'merged', { merged_into: stats.cognition_id });
+    } catch { /* 状态推进失败不影响研究结果 */ }
+  }
   recordStage(db, {
     cognition_id: stats.cognition_id,
     stage: 'reflect',
