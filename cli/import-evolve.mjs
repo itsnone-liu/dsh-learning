@@ -121,9 +121,26 @@ try {
         related: JSON.stringify([]),
         supersedes: null,
         status: 'active',
-        confidence: Number(r.importance ?? 0.6),
+        // ⚠️ 2026-12-10 外部 agent 修复：evolve 的 importance 是 **1–5 刻度**，
+        // 体系 A 的 confidence 是 **0–1**。原样透传会写出 2~3 的越界值
+        // （实测 507 条全部落在 2/3），而 enforceCapacity 按 confidence 升序
+        // 挑退役对象 ⇒ 越界高值反而最晚被裁，把库里真正有证据的 active 先挤掉。
+        confidence: Math.min(1, Math.max(0, Number(r.importance ?? 3) / 5)),
         origin: 'induction',
       });
+      // ⚠️ 2026-12-10 外部 agent 修复：继承使用历史（本文件 docstring 第 5 条
+      // 承诺了这件事，但原实现根本没写这几个计数）。
+      // 不继承 ⇒ 507 条全部 used_count=0 ⇒ 分层全掉 cold，
+      // 与「422 条真正用过的记忆不该冷启动」的设计意图相反。
+      db.prepare(
+        `UPDATE cognition SET used_count = ?, injected_count = ?, last_used_at = ?
+          WHERE id = ?`,
+      ).run(
+        Number(r.accessCount ?? 0),
+        Number(r.injectionCount ?? 0),
+        r.accessedAt ? Date.parse(r.accessedAt) : null,
+        migId,
+      );
       imported += 1;
     } catch (error) {
       failed += 1;
