@@ -97,9 +97,20 @@ try {
 
     if (dryRun) { imported += 1; continue; }
 
+    // ⚠️ **幂等**：已导入过的 id 直接跳过。
+    //
+    // 2026-12-10 实测：第二次导入时 505 条全部报
+    // `UNIQUE constraint failed: cognition.id` —— 那不是"失败"，
+    // 是"已经导过了"。不区分的话，脚本会中止在切换流程的中途。
+    const migId = `mig_${String(r.id ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 40)}`;
+    if (db.prepare('SELECT id FROM cognition WHERE id = ?').get(migId)) {
+      skipped += 1;
+      continue;
+    }
+
     try {
       insertCognition(db, {
-        id: `mig_${String(r.id ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 40)}`,
+        id: migId,
         kind,
         scope,
         machine_id: scope === 'machine' ? machineId : null,
