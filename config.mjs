@@ -13,6 +13,45 @@ import { join } from 'node:path';
 
 const HOME = process.env.DSH_LEARNING_HOME || join(homedir(), '.dsh-learning');
 
+/**
+ * 加载 `~/.dsh/learning.env`（如果存在）。
+ *
+ * ## 为什么需要
+ *
+ * 每台机器的 LLM key 不一样（芒种用 token-plan 网关的 BAILIAN key，
+ * 处暑用 TOKENPLAN_API_KEY，CI 用 llmapi）。把它们写进 cron 命令行
+ * 很难看也不安全 ⇒ **key 存在机器自己的文件里**，配置随机器走。
+ *
+ * 规则：
+ *   - 文件不存在 ⇒ 什么都不做（不是错误）
+ *   - **已存在的环境变量优先**（显式设置应当压过文件）
+ *   - 只认 `KEY=VALUE` 与 `export KEY=VALUE`，忽略注释与空行
+ */
+function loadEnvFile() {
+  const path = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'learning.env');
+  if (!existsSync(path)) return;
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    let value = m[2].trim();
+    // 去掉行尾注释与引号
+    if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+    else if (value.startsWith("'") && value.endsWith("'")) value = value.slice(1, -1);
+    if (process.env[key] === undefined || process.env[key] === '') {
+      process.env[key] = value;
+    }
+  }
+}
+
+loadEnvFile();
+
 function int(name, fallback) {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return fallback;
@@ -189,7 +228,7 @@ export function isPaused() {
 }
 
 // Local import kept at the bottom so the module has no side effects at load time.
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 function require_fs_exists(p) {
   return existsSync(p);
 }
