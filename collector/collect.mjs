@@ -56,6 +56,53 @@ export function machineId() {
  * 真实 session id 在会话**内部**（`session` 事件的 id），由 collectFile
  * 读 header 时取得；这里只记目录名作为 `dirHint` 兜底。
  */
+/**
+ * 按**来源目录**轮转排序候选文件（公平调度）。
+ *
+ * ## 为什么需要它（2026-12-10，芒种实测）
+ *
+ * 采集有配额（`maxSessionsPerRun`，默认 40）。候选按 mtime 排序时，
+ * **某个入口会被饿死**：
+ *
+ *   - 降序（最新的先采）：mtime 新的目录先被采光，然后才轮到旧的
+ *     ⇒ 看起来"会轮到"，但每轮只有 40 个配额，旧的目录**可能永远轮不到**
+ *     （芒种：439 个 AI-Teaching-Assistant 会话 + 7 个 home 入口会话）。
+ *   - 升序（最老的先采）：同理，只是方向反了。
+ *
+ * 真正的问题不是方向，是**配额被单个大目录吃光**。
+ *
+ * ## 做法
+ *
+ * 按来源目录（会话文件所在的一级目录 = cwd 编码）**轮转**：
+ * 每个目录轮流出一个，直到所有目录都出完或配额用尽。
+ * ⇒ **任何入口每轮都有机会**，不会被大目录挤掉。
+ *
+ * 目录内按 mtime **升序**（最老的先补，便于 checkpoint 单调前进）。
+ *
+ * @param {Array<{path:string, mtime:number}>} files
+ * @returns {Array} 同样的元素，轮转后的顺序
+ */
+export function roundRobinByDir(files) {
+  const groups = new Map();
+  for (const f of files) {
+    // 一级目录名 = cwd 编码（`--D-AI-Teaching-Assistant--` / `--C-cygwin64-home-pc--`）
+    const dir = String(f.path ?? '').split(/[\\/]/).slice(0, -2).join('/');
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(f);
+  }
+  for (const list of groups.values()) list.sort((a, b) => a.mtime - b.mtime);
+  const out = [];
+  const lists = [...groups.values()];
+  for (let i = 0; out.length < files.length; i += 1) {
+    let any = false;
+    for (const list of lists) {
+      if (i < list.length) { out.push(list[i]); any = true; }
+    }
+    if (!any) break;
+  }
+  return out;
+}
+
 export function listSessionLogs(root, { limit = Infinity, maxDepth = 6 } = {}) {
   if (!existsSync(root)) return [];
   const out = [];
@@ -225,11 +272,23 @@ export function runCollect(db, opts) {
     if (dead.has(f.path)) continue;               // ③ 失败次数超限 → 跳过
     fresh.push(f);
   }
-  // 新文件优先（mtime 降序：越新越先）；
-  // 旧文件（回填）按 mtime **升序**——从最老的开始补，checkpoint 才能单调前进。
-  fresh.sort((a, b) => b.mtime - a.mtime);
-  stale.sort((a, b) => a.mtime - b.mtime);
-  const candidates = [...regrown, ...fresh, ...stale];
+  // ⚠️ 2026-12-10（芒种实测发现）：**按 mtime 排序会让某些入口永远采不到**。
+  //
+  // 芒种有 469 个会话文件，其中 7 个来自 `--C-cygwin64-home-pc--`
+  // （**headless / web / grok 入口的会话**，cwd 在 home 下）。
+  //
+  // 纯按 mtime 排（无论升降序）：那 7 个要么排最前被一次性采掉（降序，
+  // 但它们 mtime 最新 ⇒ 降序时**排最前** ⇒ 反而该先采到），
+  // 要么排最后被配额截断（升序）。
+  //
+  // 实际现象是**排最后**：因为 `listSessionLogs` 内部先降序排过一遍，
+  // 而采集器只对 `fresh` 排序 —— 但 **`fresh` 里混着所有来源目录**，
+  // 一旦某个目录的会话特别多（芒种的 AI-Teaching-Assistant 有 439 个），
+  // 配额就全被它吃掉。
+  //
+  // ⇒ **按来源目录轮转**：每个目录每轮各取若干个，
+  // 保证任何入口都不会饿死。目录内按 mtime 升序（最老的先补）。
+  const candidates = roundRobinByDir([...regrown, ...fresh, ...stale]);
 
   const stats = {
     files: 0, episodes: 0, inserted: 0, updated: 0, bytes: 0,
