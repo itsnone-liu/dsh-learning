@@ -129,6 +129,11 @@ evolve 的 `accessCount` 会映射到 `used_count` ⇒ **继承下来的记忆�
 
 ### 2.10 ⚠️⚠️ **禁用 evolve 的正确做法：从 bundles 里移除**（实测踩到）
 
+> **2026-12-10 补充**：这个坑**不只处暑有** —— 小白马的 `feishu` profile
+> 和芒种的 `feishu` profile 都是同样的问题（带 config 的 override +
+> `disabled: true` ⇒ 无效）。三台机器已全部核查并修好。
+> **判据**：带 config 的 override，`disabled` 无效；无 config 的 override 才生效。
+
 **`disabled: true` 对带 `config:` 的 override 无效。**
 
 DSH 的判定（`dsh-app-boot/lib/index.js`）：
