@@ -417,63 +417,203 @@ export function reevaluateCandidates(db, { limit = 100 } = {}) {
 }
 
 /**
- * Capacity governance. Active rows are capped by count AND chars; the lowest value
- * rows are retired (never deleted) so the decision stays auditable and reversible.
- * Order of sacrifice: idle first, then low confidence, then oldest.
+ * 容量治理 —— 按**认知生命周期**决定，而不是"按 confidence 排序退役"。
  *
- * A1 (2026-12-09): **abstract rows are protected** from both retirement paths.
+ * ## 用户的要求（2026-12-10）
  *
- * The old order was `confidence ASC, last_recalled_at ASC` — which retires the
- * *least recently recalled* rows first. But that is precisely the profile of a
- * generalisation: an `insight`/`methodology` is recalled rarely (it applies
- * rarely) but is expensive to re-derive. Meanwhile the concrete `env_fact`s that
- * dominate the store are cheap to re-derive from a log.
+ * > 「长期则应当将低频冷却与认知失效区分开：
+ * > 长期未使用 → 降低活跃度 / 内容重复 → 合并、归纳 / 认识过时 → 标记失效 /
+ * > 被新证据否定 → 修订或退役 / 当前不相关 → 退出工作记忆。
+ * > **不要仅仅因为容量不足，就让仍然成立的认知变得无法正常召回。**」
  *
- * So the old rule systematically threw away exactly the rows worth keeping.
- * Now: abstract kinds are excluded from the victim list, and only if the store
- * is still over budget after every non-abstract row is gone does an abstract
- * row get retired (last resort, and it is recorded as such).
+ * ## 关键设计：五种情况里**只有两种该动库**
+ *
+ * | 情况        | 正确处理    | 动 status？ |
+ * |------------|-----------|------------|
+ * | 长期未使用   | 降低活跃度   | ✘ |
+ * | 内容重复     | 合并、归纳   | ✘（合并路径）|
+ * | 认识过时     | 标记失效     | ✔ |
+ * | 被新证据否定 | 修订或退役   | ✔ |
+ * | 当前不相关   | 退出工作记忆 | ✘ |
+ *
+ * ⇒ 容量压力下，**先降活跃度（cooling），实在不行才退役**，
+ *   而且退役时优先退役**已判定失效的**（stale / superseded），
+ *   **不是**按 confidence 排序把仍然成立的认知清掉。
+ *
+ * ## 与旧版的差别
+ *
+ * 旧版（2026-12-10 之前）：`ORDER BY confidence ASC, last_recalled_at ASC`
+ * ⇒ **仍然成立但 confidence 低的认知被优先退役**。
+ * 那正是用户说的"仅仅因为容量不足，就让仍然成立的认知变得无法正常召回"。
+ *
+ * 新版：
+ *   1. **cooling** —— 长期未使用 ⇒ 标 lifecycle='cooling'，
+ *      **不改 status**（仍可被召回），但它会因 idle 落到 cold 层。
+ *   2. **stale / superseded** —— 已判定失效 ⇒ 优先退役。
+ *   3. 仍超预算 ⇒ 退役**非抽象**里最不活跃的（而不是 confidence 最低的）。
+ *   4. 抽象 kind 仍然受保护（最后手段才动，且记录原因）。
+ *
+ * @param {object} db
+ * @param {object} opts
+ * @param {number} opts.maxRecords
+ * @param {number} opts.maxChars
+ * @param {number} [opts.retireIdleDays=30] - 多久没用算"冷却"
+ * @param {boolean} [opts.protectAbstract=true]
+ * @returns {{retired:number, cooled:number, overBy:number, protectedSkipped:number}}
  */
-export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30, protectAbstract = true }) {
+export function enforceCapacity(db, {
+  maxRecords, maxChars, retireIdleDays = 30, protectAbstract = true, cooldownDays = null,
+}) {
   const now = Date.now();
   const idleCutoff = now - retireIdleDays * 86_400_000;
+  // 冷却的门槛比退役宽松：60 天没用 ⇒ 冷却（但没失效）。
+  const coolCutoff = now - (cooldownDays ?? Math.max(retireIdleDays * 2, 60)) * 86_400_000;
   let retired = 0;
+  let cooled = 0;
   let protectedSkipped = 0;
 
-  const isAbstract = (kind) => protectAbstract && ABSTRACT_KINDS.has(kind);
+  // ⚠️ 2026-12-10：**迁移来的认知不该自动享受抽象保护**。
+  //
+  // evolve 的 decision / todo / preference / note 被映射成 `insight`
+  // （体系 A 里 insight 属 ABSTRACT_KINDS ⇒ 受容量保护）。但它们**不是**
+  // "重新推导代价高的抽象" —— 一条项目决策的重新推导代价很低。
+  //
+  // ⇒ 判据：**看它是不是原生抽象**，而不是映射后的 kind。
+  //   原生抽象（出生就是 insight/methodology/framework）⇒ 保护。
+  //   迁移来的（evidence_refs 里有 `evolve:` 标记）⇒ 按**原始 evolve 类型**判：
+  //     lesson / fact        ⇒ 算抽象（教训和事实值得留）
+  //     decision/todo/preference/note ⇒ **不保护**（具体的判断与事项）
+  const isAbstract = (kind, row) => {
+    if (!protectAbstract) return false;
+    const refs = String(row?.evidence_refs ?? '');
+    if (refs.includes('evolve:')) {
+      if (/evolve:(decision|todo|preference|note)\b/.test(refs)) return false;
+      if (/evolve:(lesson|fact)\b/.test(refs)) return true;
+      return true;  // 没标出原始类型（老数据）⇒ 保守
+    }
+    return ABSTRACT_KINDS.has(kind);
+  };
+  // 终态 lifecycle（已判定失效）—— 与 learner/lifecycle.mjs 的 TERMINAL_LIFECYCLES 一致。
+  const TERMINAL = ['stale', 'superseded'];
 
-  const idle = db
+  // ── 第 1 步：判定生命周期（**不改 status**）────────────────────
+  //
+  // 「长期未使用」⇒ cooling。这是**降活跃度**，不是失效。
+  //
+  // ⚠️ 关键：cooling 的行**仍然 active**，仍可被召回 ——
+  //   它只是因为 idle 而落到 cold 层，需要更多相关性才能被选中。
+  //   这正是"降低活跃度"而不是"无法召回"。
+  const cooling = db
     .prepare(
       `SELECT id, kind FROM cognition WHERE status = 'active'
-        AND COALESCE(last_recalled_at, updated_at) < ? AND confidence < 0.8`,
+        AND (lifecycle IS NULL OR lifecycle NOT IN ('stale', 'superseded'))
+        AND COALESCE(last_used_at, last_recalled_at, last_injected_at, updated_at) < ?`,
     )
-    .all(idleCutoff);
-  for (const row of idle) {
-    if (isAbstract(row.kind)) { protectedSkipped += 1; continue; }
-    db.prepare("UPDATE cognition SET status='retired', retired_reason='idle', updated_at=? WHERE id=?")
-      .run(now, row.id);
+    .all(coolCutoff);
+  for (const row of cooling) {
+    db.prepare(
+      `UPDATE cognition SET lifecycle='cooling',
+         lifecycle_reason=COALESCE(lifecycle_reason, ?), updated_at=? WHERE id=?`,
+    ).run(`idle>${Math.round((now - coolCutoff) / 86_400_000)}d`, now, row.id);
+    cooled += 1;
+  }
+
+  // ── 第 1.5 步：容量压力下，**先把最不活跃的降级为 cooling** ─────
+  //
+  // ⚠️ 这是用户那句话的直接落点：
+  //   「不要仅仅因为容量不足，就让仍然成立的认知变得无法正常召回。」
+  //
+  // 降活跃度**不释放任何空间**（行还在库里，还在字符预算里）——
+  // 但它**改变了召回时的优先级**：cooling 的行在分层上落到 cold，
+  // 需要更多相关性才能被选中。
+  //
+  // ⇒ 所以"降活跃度"**不能**替代退役来满足容量上限。
+  //   真正的容量治理只能是：**要么放宽上限，要么退役**。
+  //
+  // ⇒ 这里的做法是：**先把该冷却的都标上 cooling（这样"降活跃度"这个
+  //   状态被真实记录、可观测）**，然后退役时**优先退役已判定失效的**，
+  //   剩下才动仍然成立但最不活跃的 —— 并**记下它是因为容量**。
+  //
+  // ⚠️ 重要：cooling 的行**不占额外空间**，所以这一步不会让
+  //   "超出量"变小。它是**状态标记**，不是配额操作。
+  const statsPre = db
+    .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content)),0) AS chars FROM cognition WHERE status='active'")
+    .get();
+  const pressure = statsPre.n > maxRecords || statsPre.chars > maxChars;
+  if (pressure) {
+    // 容量紧张 ⇒ 把"还没被判定失效、但也不活跃"的都标成 cooling，
+    // 让"降活跃度"这个中间状态真实存在（而不是直接跳到退役）。
+    const toCool = db
+      .prepare(
+        `SELECT id FROM cognition WHERE status='active'
+           AND COALESCE(lifecycle,'unknown') NOT IN ('stale','superseded','cooling')
+           AND COALESCE(last_used_at, last_recalled_at, last_injected_at, updated_at, 0) < ?`,
+      )
+      .all(now - retireIdleDays * 86_400_000);
+    for (const row of toCool) {
+      db.prepare(
+        "UPDATE cognition SET lifecycle='cooling', lifecycle_reason=?, updated_at=? WHERE id=?",
+      ).run('capacity_pressure', now, row.id);
+      cooled += 1;
+    }
+  }
+
+  // ── 第 2 步：退役**已判定失效**的（stale / superseded）─────────
+  //
+  // 这两条是**已经有人下过结论**的（内容过时 / 被新证据否定），
+  // 它们退役不违反"不要让仍然成立的认知无法召回"。
+  const dead = db
+    .prepare(
+      `SELECT id, kind, lifecycle FROM cognition WHERE status = 'active'
+        AND lifecycle IN ('stale', 'superseded')`,
+    )
+    .all();
+  for (const row of dead) {
+    db.prepare(
+      "UPDATE cognition SET status='retired', retired_reason=?, updated_at=? WHERE id=?",
+    ).run(`lifecycle:${row.lifecycle}`, now, row.id);
     retired += 1;
   }
 
+  // ── 第 3 步：仍超预算 ⇒ 退役"非抽象里最不活跃的"────────────
+  //
+  // ⚠️ 不再按 confidence ASC 排序 —— 那是"把仍然成立的认知清掉"的原因。
+  //   改成按**最近使用时间**（越久没用越先退），因为：
+  //   - confidence 低但**刚用过**的认知是活的（confidence 只是置信度，不是价值）；
+  //   - 长期没用且没被判定失效的，是最该"先让位"的。
   const stats = db
     .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content)),0) AS chars FROM cognition WHERE status='active'")
     .get();
   let { n, chars } = stats;
-  if (n <= maxRecords && chars <= maxChars) return { retired, overBy: 0, protectedSkipped };
+  if (n <= maxRecords && chars <= maxChars) {
+    return { retired, cooled, overBy: 0, protectedSkipped };
+  }
 
   const victims = db
     .prepare(
-      `SELECT id, kind, LENGTH(content) AS chars FROM cognition WHERE status='active'
-        ORDER BY confidence ASC, COALESCE(last_recalled_at, 0) ASC, created_at ASC`,
+      `SELECT id, kind, LENGTH(content) AS chars, lifecycle, evidence_refs FROM cognition WHERE status='active'
+        ORDER BY COALESCE(last_used_at, last_recalled_at, last_injected_at, updated_at, 0) ASC,
+                 CASE lifecycle WHEN 'cooling' THEN 0 WHEN 'duplicate' THEN 1 ELSE 2 END ASC,
+                 created_at ASC`,
     )
     .all();
 
   // Phase 1: non-abstract rows only.
   for (const v of victims) {
     if (n <= maxRecords && chars <= maxChars) break;
-    if (isAbstract(v.kind)) { protectedSkipped += 1; continue; }
-    db.prepare("UPDATE cognition SET status='retired', retired_reason='capacity', updated_at=? WHERE id=?")
-      .run(now, v.id);
+    if (isAbstract(v.kind, v)) { protectedSkipped += 1; continue; }
+    // ⚠️ 退役原因要**区分两种**：
+    //   - 'capacity'         —— 仍然成立，只是**因为容量不足**让位
+    //   - 'capacity_invalid' —— 已判定失效（过时/被否定），容量只是顺带
+    //
+    // 用户的要求：「不要仅仅因为容量不足，就让仍然成立的认知变得无法正常召回。」
+    // ⇒ 两种原因必须可分辨，否则事后无法判断"这条是不是白丢了"。
+    const reason = TERMINAL.includes(v.lifecycle)
+      ? 'capacity_invalid'
+      : 'capacity';
+    db.prepare(
+      "UPDATE cognition SET status='retired', retired_reason=?, updated_at=? WHERE id=?",
+    ).run(reason, now, v.id);
     n -= 1;
     chars -= v.chars;
     retired += 1;
@@ -484,7 +624,7 @@ export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30,
   if (n > maxRecords || chars > maxChars) {
     for (const v of victims) {
       if (n <= maxRecords && chars <= maxChars) break;
-      if (!isAbstract(v.kind)) continue;
+      if (!isAbstract(v.kind, v)) continue;
       const still = db.prepare("SELECT status FROM cognition WHERE id=?").get(v.id);
       if (!still || still.status !== 'active') continue;
       db.prepare("UPDATE cognition SET status='retired', retired_reason='capacity_abstract_last_resort', updated_at=? WHERE id=?")
@@ -494,7 +634,7 @@ export function enforceCapacity(db, { maxRecords, maxChars, retireIdleDays = 30,
       retired += 1;
     }
   }
-  return { retired, overBy: Math.max(0, chars - maxChars), protectedSkipped };
+  return { retired, cooled, overBy: Math.max(0, chars - maxChars), protectedSkipped };
 }
 /**
  * Consolidate near-duplicate experience.

@@ -79,6 +79,7 @@ try {
       (KIND_CONFIDENCE[origKind] ?? 0.4) + (Number(r.importance ?? 3) - 3) * 0.05));
     // 计数语义修正：used_count ← injectionCount，injected_count ← accessCount
     const wantUsed = Number(r.injectionCount ?? 0);
+    const lastUsedAt = r.accessedAt ? Date.parse(r.accessedAt) || null : null;
     const wantInj = Number(r.accessCount ?? 0);
 
     const scopeChanged = row.scope !== wantScope;
@@ -114,7 +115,8 @@ try {
 
     db.prepare(
       `UPDATE cognition SET scope=?, project=?, kind=?, confidence=?,
-              used_count=?, injected_count=?, evidence_refs=?, updated_at=?
+              used_count=?, injected_count=?, evidence_refs=?,
+              last_used_at=?, updated_at=?
         WHERE id=?`,
     ).run(
       wantScope,
@@ -124,6 +126,11 @@ try {
       wantUsed,
       wantInj,
       newRefs,
+      // ⚠️ **last_used_at 要写 evolve 的真实 accessedAt**。
+      //   不写的话它落到 updated_at（= 现在）⇒ 所有迁移记忆看起来"刚用过"
+      //   ⇒ 冷却判定永远不触发 ⇒ "低频冷却"这个状态形同虚设。
+      //   （2026-12-10 实测：修了这里，idle 才从 0 天变成真实值。）
+      lastUsedAt,
       Date.now(),
       migId,
     );

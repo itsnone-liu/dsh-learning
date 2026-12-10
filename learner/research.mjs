@@ -14,6 +14,7 @@ import { complete, LlmError, isContentBlocked, withModel } from './llm.mjs';
 import { RESEARCHER_SYSTEM, renderCognition } from './prompts.mjs';
 import { parseResearch, KIND_MAX_CHARS, ORIGINS, DEFAULT_ORIGIN } from './parse.mjs';
 import { applyCandidate } from './curate.mjs';
+import { markLifecycle } from './lifecycle.mjs';
 import { renderEpisodeCompact } from './sessionize.mjs';
 import {
   searchEpisodes, searchCognition, recordTrail, getCognitionById,
@@ -509,6 +510,68 @@ export function applyConclusion(db, seed, conclusion) {
   if (type === 'NOTHING') {
     recordStage(db, { episode_id: seed.ref, stage: 'research', signal: 'nothing', value: 0 });
     return null;
+  }
+  // ⚠️ 2026-12-10（用户评审第 6 条）：**REFINE = 修订既有认知**。
+  //
+  // 用户的表：
+  //   「被新证据否定 → 修订或退役」
+  //   「认识过时 → 标记失效」
+  //
+  // 原来的实现：REFINE 落到下面的一般分支 ⇒ 被当成**一条新的 insight** 存进去
+  // ⇒ 结果库里同时有"旧的认识"和"新的认识"，**互相矛盾**
+  //   （模型会同时看到两个说法，而旧的那条仍然是 active）。
+  //
+  // 现在：REFINE 明确指向一条**既有认知**，做三件事：
+  //   1. 旧的那条标记 lifecycle='superseded'，并记下被谁取代；
+  //   2. 新的内容**走正常闸门**存成新认知（仍是 candidate，过证据那一关）；
+  //   3. 新认知记 `supersedes` = 旧的那条 ⇒ 关系可追溯。
+  //
+  // 模型没给 target（要修订哪一条）⇒ 退化成普通新认知，
+  // 但**留下痕迹**（stage: refine_without_target）——那比"存一条矛盾的认知"好，
+  // 但不算真正的修订。
+  if (type === 'REFINE') {
+    const target = String(conclusion.target ?? conclusion.refines ?? conclusion.supersedes ?? '').trim();
+    if (target) {
+      const old = db.prepare('SELECT id, status FROM cognition WHERE id=?').get(target);
+      if (old) {
+        const rKind = String(conclusion.kind ?? 'insight').toLowerCase();
+        const rContent = String(conclusion.content ?? '').replace(/\s+/g, ' ').trim();
+        if (rContent.length >= 6) {
+          const maxChars = KIND_MAX_CHARS[rKind] ?? 400;
+          const ep = seed.episode;
+          const newCog = applyCandidate(db, {
+            kind: rKind,
+            scope: conclusion.scope === 'user' || conclusion.scope === 'machine'
+              ? conclusion.scope
+              : (seed.kind === 'topic' || seed.kind === 'note' ? 'machine' : 'project'),
+            confidence: Math.max(0, Math.min(1, Number(conclusion.confidence ?? 0.6))),
+            content: rContent.length > maxChars ? `${rContent.slice(0, maxChars - 1)}…` : rContent,
+            evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.map(String) : [],
+            origin: ORIGINS.has(conclusion.origin) ? conclusion.origin : DEFAULT_ORIGIN,
+          }, {
+            machine_id: ep?.machine_id ?? seed.note?.machine_id ?? seed.machine_id ?? null,
+            project: ep?.project ?? conclusion.project ?? null,
+            episode_id: ep?.episode_id ?? null,
+          });
+          if (newCog?.id) {
+            // 旧的那条：标记失效（**不立即退役** —— 决策要可审计、可回滚）。
+            markLifecycle(db, target, 'superseded', {
+              reason: String(conclusion.reason ?? `被 ${newCog.id} 取代`),
+              retire: false,
+              supersededBy: newCog.id,
+            });
+            db.prepare('UPDATE cognition SET supersedes=? WHERE id=?').run(target, newCog.id);
+            recordStage(db, {
+              episode_id: ep?.episode_id ?? null,
+              stage: 'research', signal: 'refine', value: 1,
+              cognition_id: newCog.id,
+            });
+            return newCog.id;
+          }
+        }
+      }
+    }
+    recordStage(db, { episode_id: seed.ref, stage: 'research', signal: 'refine_without_target', value: 0 });
   }
   const kind = String(conclusion.kind ?? (type === 'METHODOLOGY' ? 'methodology' : 'insight')).toLowerCase();
   const maxChars = KIND_MAX_CHARS[kind] ?? 400;

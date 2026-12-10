@@ -12,6 +12,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { config, isPaused } from '../config.mjs';
 import { openStore, ensureEpisodeIndex, backfillLearnState, noteCounts, getMeta, setMeta } from '../store/db.mjs';
 import { runReflection } from '../learner/reflect.mjs';
+import { lifecycleCounts } from '../learner/lifecycle.mjs';
 import { listOpportunities, updateOpportunityStatus, opportunityCounts } from '../store/opportunity.mjs';
 import { runCollect, machineId } from '../collector/collect.mjs';
 import { observeSessions } from '../learner/observe-session.mjs';
@@ -314,6 +315,12 @@ const capacity = enforceCapacity(db, {
   maxChars: config.activeMaxChars,
   retireIdleDays: config.retireIdleDays,
 });
+// ⚠️ 2026-12-10（用户评审第 6 条）：**生命周期分布要可见**。
+//
+// 容量治理现在按生命周期判定（冷却 ≠ 失效），
+// 所以必须能看到"有多少条在冷却、有多少条被判定失效" ——
+// 否则容量压力下的行为是黑箱。
+const lifecycle = lifecycleCounts(db);
 
 const summary = {
   event: 'nightly',
@@ -340,6 +347,7 @@ const summary = {
   notes,
   reflection,
   capacity,
+  lifecycle,
 };
 log(summary);
 console.log(JSON.stringify(summary, null, 2));

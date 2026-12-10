@@ -447,6 +447,39 @@ function migrate(db) {
     }
   }
   db.exec("CREATE INDEX IF NOT EXISTS cognition_usage ON cognition(used_count, effective_count)");
+  // 2026-12-10（用户评审第 6 条的延伸）：**认知的生命周期判定**。
+  //
+  // 原来只有 status（candidate/active/retired）+ retired_reason，
+  // 容量压力下只有"退役 / 不退役"两个选择 ——
+  // 而用户要的五种情况里，**只有两种该动库**：
+  //
+  //   | 情况        | 正确处理   | 动库？  |
+  //   |------------|-----------|---------|
+  //   | 长期未使用   | 降低活跃度  | ✘       |
+  //   | 内容重复     | 合并、归纳  | ✘（合并时）|
+  //   | 认识过时     | 标记失效    | ✔       |
+  //   | 被新证据否定 | 修订或退役  | ✔       |
+  //   | 当前不相关   | 退出工作记忆 | ✘       |
+  //
+  // ⇒ lifecycle 记录"这条认知当前处于哪种状态"，
+  //   让"未使用"与"不相关"**不必**通过退役来表达。
+  //
+  //   - NULL/'unknown'  —— 还没判定
+  //   - 'current'       —— 仍然成立
+  //   - 'cooling'       —— 长期未使用（活跃度降低，但**没有失效**）
+  //   - 'duplicate'     —— 与别的认知重复（待合并）
+  //   - 'stale'         —— 认识过时（**可退役**）
+  //   - 'superseded'    —— 被新证据否定（**可退役或修订**）
+  //
+  // ⚠️ lifecycle **不改变 status** —— status='active' 仍可被召回；
+  //   "冷却"的那条在**分层**上落到 cold（靠 effective_count / idle 体现）。
+  if (!cogCols.includes('lifecycle')) {
+    db.exec("ALTER TABLE cognition ADD COLUMN lifecycle TEXT");
+  }
+  if (!cogCols.includes('lifecycle_reason')) {
+    db.exec("ALTER TABLE cognition ADD COLUMN lifecycle_reason TEXT");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS cognition_lifecycle ON cognition(lifecycle, status)");
   // 2026-12-10：认知线索表的 count 列（同一联想被反复提出的次数）。
   // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须显式 ALTER。
   const noteCols = db.prepare('SELECT name FROM pragma_table_info(?)').all('cognition_note').map((r) => r.name);
