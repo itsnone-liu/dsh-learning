@@ -65,15 +65,18 @@ evolve 注入 505 条（约 137K 字符），体系 A 再注入一批 ⇒ 上下
 - **不要**改成处理体系 A 的注入 —— 体系 A 有自己的 `a1-workset` 退出机制，
   两套都开会重复
 
-### 2.3 导入的 505 条**全部是 candidate**，不是 active
+### 2.3 导入的 507 条是 **active**（实测，不是 candidate）
 
-体系 A 的闸门要求证据跨度和 session 数。evolve 的记忆**没有这套证据格式**。
+⚠️ 我原先在这份方案里写的是"全部是 candidate"——**那是错的**，
+写的时候没实测。实测结果：
 
-⇒ 导入后它们**不会立刻被注入**（candidate 默认不注入），需要经过研究循环
-   逐步升为 active。**这是好事**（避免 505 条未验证内容直接进上下文），
-   但你要知道：**切换后第一周，体系 A 实际注入的量会远小于 evolve 之前**。
+- `import-evolve.mjs` 把它们导成 **`active`**（507 条全是 active）。
+  这**忠于 evolve 的语义**（evolve 的记录没有 status 字段，"存在=在生效"），
+  也和 `§2.4` 的"分层冷启动"是**两件不同的事**（分层看的是使用次数，不是状态）。
+- evolve 现在的记录数是 **507**（不是 505 —— 切换期间 evolve 又长了 2 条）。
 
-   ⇒ **缓解**：见 `§2.4`。
+⇒ **切换后体系 A 立刻能用上这 507 条**，不会因为状态而丢记忆。
+   实测注入里能看到它们（`source.summary` 里是 `mig_*` id）。
 
 ### 2.4 分层冷启动：全在 cold 层
 
@@ -124,19 +127,32 @@ evolve 的 `accessCount` 会映射到 `used_count` ⇒ **继承下来的记忆�
    **不要先删** —— 删了才发现有依赖就来不及了。
 
 
-### 2.10 ⚠️ `disabled: true` 的位置（实测踩到）
+### 2.10 ⚠️⚠️ **禁用 evolve 的正确做法：从 bundles 里移除**（实测踩到）
 
-`disabled` 必须是 **`- id: evolve` 这一项的同级键**（2 空格缩进，与 `name:` 同级），
-**不能放进 `config:` 块里面** —— 放进去会被当成 evolve 的一个配置项，**禁用无效**。
+**`disabled: true` 对带 `config:` 的 override 无效。**
 
-正确：
-```yaml
-- id: evolve
-  name: 'dsh-evolve'
-  config:
-    memoryMaxChars: 160000
-  disabled: true          # ← 这里（与 name 同级，config 块外）
+DSH 的判定（`dsh-app-boot/lib/index.js`）：
+```js
+if (row.config === void 0 && row.group !== true && (row.disabled === true || ...)) continue;
 ```
+⇒ **`config` 存在时，`disabled` 被忽略**。
+
+实测：处暑的 evolve override 带着 `config:`（memoryMaxChars 等），
+加 `disabled: true` 后 **evolve 照常加载、照常注入**（切换后 40 分钟里注了 31 次）。
+
+**正确做法**：把 `dsh-evolve` 从 profile 的 bundle 列表里去掉：
+
+```jsonc
+// ~/.dsh/profiles/feishu/package.json
+"dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base"] } }   // ← 去掉 "dsh-evolve"
+```
+
+然后**删掉**那个 `- id: evolve` override —— 否则会报
+`patch: entry "evolve" not found`。
+
+验证：`dsh --profile feishu --dump-config | grep -c dsh-evolve` ⇒ **0**。
+
+> **回滚**：把 `dsh-evolve` 加回 bundles 即可（数据文件一直保留）。
 
 ### 2.11 ⚠️ 验证"evolve 被禁用"不要看配置树
 
