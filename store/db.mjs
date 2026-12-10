@@ -365,6 +365,26 @@ CREATE TABLE IF NOT EXISTS reflection_opportunity (
 );
 CREATE INDEX IF NOT EXISTS idx_opp_status ON reflection_opportunity(status, updated_at ASC);
 CREATE INDEX IF NOT EXISTS idx_opp_project ON reflection_opportunity(project_id, type);
+
+-- 2026-12-10（用户审阅 §5-4）：**项目身份与别名映射**。
+--
+-- ## 为什么不用字符串包含匹配
+--
+-- 原来材料加载器用"项目名互相包含"来判断"是不是同一个项目"。
+-- 实测两个反例：
+--   - 「g1-textbook」（事件里写的）与「g1」（库里的）匹配不上 ⇒ 定向加载失效
+--   - 「foo」 与 「foobar」 会互相包含 ⇒ **错误匹配到别的项目**
+--
+-- ⇒ 改成**显式的别名表**：别名 → 规范项目名。查不到就是查不到，
+-- 不猜。查不到时宁可少加载，也不加载错项目的材料。
+CREATE TABLE IF NOT EXISTS project_alias (
+  machine_id       TEXT NOT NULL,
+  alias           TEXT NOT NULL,
+  canonical_project TEXT NOT NULL,
+  created_at      INTEGER NOT NULL,
+  PRIMARY KEY (machine_id, alias)
+);
+CREATE INDEX IF NOT EXISTS idx_project_alias_canon ON project_alias(canonical_project);
 `;
 
 export function openStore(dbPath, { readonly = false } = {}) {
@@ -1285,6 +1305,54 @@ export function backfillLearnState(db, { force = false } = {}) {
   }
   setMeta(db, 'learn_state_backfilled', '1');
   return n;
+}
+
+// ─────────────────────────── 项目身份与别名（§5-4）───────────────────────────
+
+/**
+ * 登记一个项目别名。
+ *
+ * @param {string} machine_id
+ * @param {string} alias - 别名（Agent/事件里写的名字）
+ * @param {string} canonical - 规范名（库里 episode.project 用的那个）
+ */
+export function registerProjectAlias(db, { machine_id, alias, canonical } = {}) {
+  const m = String(machine_id ?? '').trim();
+  const a = String(alias ?? '').trim();
+  const c = String(canonical ?? '').trim();
+  if (!m || !a || !c) return { action: 'rejected', reason: 'empty' };
+  db.prepare(
+    `INSERT INTO project_alias(machine_id, alias, canonical_project, created_at)
+     VALUES(?,?,?,?)
+     ON CONFLICT(machine_id, alias) DO UPDATE SET canonical_project = excluded.canonical_project`,
+  ).run(m, a, c, Date.now());
+  return { action: 'upserted', alias: a, canonical: c, machine_id: m };
+}
+
+/**
+ * 把一个项目名解析成规范名。
+ *
+ * 查别名表；查不到就**原样返回**（并记录下来，等于"这个别名还没登记"）。
+ *
+ * ⚠️ **不做字符串包含匹配**（用户审阅 §5-4）：
+ * "g1" 与 "g1-textbook" 用包含匹配会互认，但 "g1" 与 "g12" 也会 ——
+ * 而它们可能是完全不同的项目。身份必须**显式登记**。
+ */
+export function resolveProject(db, machine_id, name) {
+  const n = String(name ?? '').trim();
+  if (!n) return { canonical: '', known: false };
+  const row = db.prepare(
+    'SELECT canonical_project FROM project_alias WHERE machine_id = ? AND alias = ?',
+  ).get(machine_id ?? '', n);
+  if (row) return { canonical: row.canonical_project, known: true };
+  return { canonical: n, known: false };
+}
+
+/** 某台机器上已登记的所有别名（给 report / 排查用）。 */
+export function listProjectAliases(db, machine_id = null) {
+  return machine_id
+    ? db.prepare('SELECT * FROM project_alias WHERE machine_id = ? ORDER BY alias').all(machine_id)
+    : db.prepare('SELECT * FROM project_alias ORDER BY machine_id, alias').all();
 }
 
 // ───────────────────────────── 认知线索（方案 §5-2）─────────────────────────────

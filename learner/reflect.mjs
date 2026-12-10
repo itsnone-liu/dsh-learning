@@ -313,6 +313,34 @@ export function persistReflection(db, reflection, { machine_id = null, project =
   }
 
   // abstraction / reconstruct ⇒ 走正常闸门。
+  //
+  // ⚠️ 2026-12-10（用户审阅 §5-1）：**reflect 且 needs_research 时不直接存框架**。
+  //
+  // 原来的顺序是"先存反思提出的框架 → 再研究 → 研究可能又存一个框架"
+  // ⇒ 同一次认知探索产生**两条相互重复甚至矛盾的候选认识**。
+  //
+  // 现在的规则：
+  //   - needs_research !== false（要研究）⇒ **只存问题和初步线索**，
+  //     让研究循环产出正式框架。（研究否定了最初想法 ⇒ 这条线索就是演化历史）
+  //   - needs_research === false（模型说已经够了）⇒ 直接存框架。
+  if (outcome === 'reconstruct' && reflection.needs_research !== false) {
+    const clueId = insertNoteClue(db, {
+      question: `待研究的体系性问题：${clip(reflection.reason, 200)}`,
+      content: [
+        `初步方向：${clip(reflection.direction, 300)}`,
+        reflection.borrowed_from ? `借自：${clip(reflection.borrowed_from, 150)}` : '',
+        reflection.new_question ? `要检验的新问题：${clip(reflection.new_question, 200)}` : '',
+        reflection.how_to_check ? `怎么检验：${clip(reflection.how_to_check, 150)}` : '',
+      ].filter(Boolean).join('；'),
+      related_refs: (reflection.evidence ?? []).map(String),
+      machine_id, project,
+    });
+    recordStage(db, { stage: 'reflect', signal: 'reconstruct:clue_pending_research', value: 1 });
+    result.note_id = clueId;
+    result.action = 'clue_pending_research';
+    return result;
+  }
+
   const kind = outcome === 'reconstruct' ? 'framework' : 'insight';
   const content = String(
     outcome === 'reconstruct' ? reflection.direction : reflection.content,
@@ -552,6 +580,14 @@ export async function runReflection(db, cfg, opts = {}) {
 
   if (stats.problems.length) {
     // 校验没过 ⇒ **不落库任何东西**（半条结论比没有结论更糟）。
+    //
+    // ⚠️ 2026-12-10（用户审阅 §5-5）：**outcome 必须改成 invalid**。
+    //
+    // 原来 `stats.outcome` 还是模型说的那个（reconstruct/gap/…）⇒
+    // CLI 的"invalid 不算完成"排除**永远不触发** ⇒ 一次没通过校验的反思
+    // 被当成完成 ⇒ 间隔推进了 ⇒ 反思机会被标记成已处理 ⇒ 下周不再试。
+    stats.outcome = 'invalid';
+    stats.error = `invalid:${reflection.outcome}`;
     recordTrail(db, {
       seed_kind: 'reflect', seed_ref: 'periodic',
       conclusion: `invalid:${reflection.outcome}`,
@@ -661,6 +697,32 @@ export async function runReconstructionResearch(db, cfg, {
   const reconFacts = {
     ...facts,
     experiences: facts.experiences ?? [],
+    // ⚠️ 2026-12-10（用户审阅 §5-2）：**继承反思的研究意图**。
+    //
+    // 原来只继承材料 ⇒ 深度研究是"重新审视一遍材料"，而不是
+    // "继续深入反思阶段已经发现的那个问题"。
+    //
+    // 继承什么：反思认出的**现实问题**、**初步方向**、**借自哪里**、
+    // **要检验的新问题**、以及**初步认识**。
+    //
+    // 为什么关键：重构模块的提示词第一段就是"现在有一个关键问题要你判断" ——
+    // 如果那个问题是空的，模型只能自己再找一个，于是它可能找到**另一个**问题，
+    // 产出与反思结论无关的框架。
+    // 继承什么：反思认出的**现实问题**、**初步方向**、**借自哪里**、
+    // **要检验的新问题**、以及**初步认识**。
+    //
+    // 为什么关键：重构模块的提示词第一段就是"现在有一个关键问题要你判断" ——
+    // 如果那个问题是空的，模型只能自己再找一个，于是它可能找到**另一个**问题，
+    // 产出与反思结论无关的框架。
+    intent: {
+      trouble: String(reflection.trouble ?? reflection.question ?? reflection.reason ?? '').slice(0, 300),
+      direction: String(reflection.direction ?? reflection.content ?? '').slice(0, 400),
+      borrowed_from: String(reflection.borrowed_from ?? '').slice(0, 200),
+      new_question: String(reflection.new_question ?? '').slice(0, 300),
+      how_to_check: String(reflection.how_to_check ?? '').slice(0, 200),
+      reason: String(reflection.reason ?? '').slice(0, 300),
+      evidence: (reflection.evidence ?? []).map(String).slice(0, 8),
+    },
   };
 
   let res;
@@ -696,10 +758,17 @@ export async function runReconstructionResearch(db, cfg, {
   }
 
   // 落库：走认知重构模块的 persistFramework（同一套判据：只能是 candidate）。
+  //
+  // ⚠️ 2026-12-10（用户审阅 §5-3）：**证据 = 研究实际查到的 + 反思层的**。
+  // 原来只传反思的证据（那是二手摘要），研究查到的 episode id 全丢了。
   const persisted = persistFramework(db, res.proposal, {
     machine_id,
     project,
-    evidenceRefs: (reflection.evidence ?? []).map(String),
+    scope: project ? 'project' : 'machine',
+    evidenceRefs: [
+      ...(res.foundEvidence ?? []),
+      ...(reflection.evidence ?? []).map(String),
+    ].slice(0, 12),
   });
   stats.cognition_id = persisted.id ?? null;
   recordStage(db, {

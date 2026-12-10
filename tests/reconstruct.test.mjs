@@ -108,6 +108,13 @@ test('framework 落库只能是 candidate', () => {
     borrowed_from: '经济学中的需求弹性',
     new_question: '承接强度对价格的敏感度函数形状是什么？',
     how_to_check: '用 pm/am 分段数据拟合斜率',
+  }, {
+    // ⚠️ 2026-12-10（用户审阅 §5-3）：框架现在走**标准写入路径**
+    // （applyCandidate），而那条路径**要求有证据**（no_evidence ⇒ rejected）。
+    //
+    // 这不是新限制 —— 是把原来被绕过的规则补上了：
+    // 裸 INSERT 时框架可以没有证据就入库（而且不进 FTS，永远搜不到）。
+    evidenceRefs: ['session-abc:12'],
   });
   assert.equal(r.action, 'inserted');
   const row = db.prepare('SELECT kind, status, origin, content FROM cognition WHERE id = ?').get(r.id);
@@ -131,15 +138,26 @@ test('framework 的 origin 由模型声明，不硬编码', () => {
     borrowed_from: '经济学中的需求弹性',
     new_question: '承接强度对价格的敏感度函数形状是什么？',
     how_to_check: '用 pm/am 分段数据拟合斜率',
+    evidence: ['sess-1:12'],
   };
+  // ⚠️ 2026-12-10（用户审阅 §5-3）：框架落库走标准闸门 ⇒ **必须有证据**
+  // （原来这里是裸 INSERT，绕过闸门，且 FTS 索引也没写）。
   // 模型声明 analogy ⇒ 落库就是 analogy
   const r1 = persistFramework(db, { ...base, origin: 'analogy' });
   assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r1.id).origin, 'analogy');
   // 模型声明 induction（哪怕 kind 是 framework）⇒ 落库就是 induction
-  const r2 = persistFramework(db, { ...base, origin: 'induction' });
+  //
+  // ⚠️ 2026-12-10：框架落库改走 `applyCandidate`（标准闸门）⇒ **近重复会被强化**
+  // 而不是新建。所以下面两次用**不同的 direction**（不同内容 ⇒ 不近重复），
+  // 否则第二次会被强化到第一次那一行上，origin 仍是 analogy。
+  const r2 = persistFramework(db, {
+    ...base, origin: 'induction', direction: '把承接看作数量约束下的均衡价格',
+  });
   assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r2.id).origin, 'induction');
   // 声明了非法值 ⇒ 退回默认 induction，不写脏值
-  const r3 = persistFramework(db, { ...base, origin: 'bogus' });
+  const r3 = persistFramework(db, {
+    ...base, origin: 'bogus', direction: '把承接看作库存周期的映射',
+  });
   assert.equal(db.prepare('SELECT origin FROM cognition WHERE id=?').get(r3.id).origin, 'induction');
   db.close();
 });

@@ -40,7 +40,14 @@ const MAX_COMPARE = 12;
 const MAX_TROUBLES = 12;
 const MAX_LEADS = 12;
 import { randomUUID } from 'node:crypto';
-import { listNotes } from '../store/db.mjs';
+import { listNotes, recordTrail, recordStage } from '../store/db.mjs';
+// ⚠️ 2026-12-10（用户审阅 §5-3）：框架落库走**标准写入路径**。
+//
+// 原来这里是裸 INSERT ⇒ 绕过了 `insertCognition` 里的 `indexCognition`
+// ⇒ **FTS 索引里没有这条框架** ⇒ 它永远搜不到（存了等于没存）。
+//
+// `curate.mjs` 不导入本模块 ⇒ 没有循环依赖。
+import { applyCandidate } from './curate.mjs';
 
 /**
  * 程序提供的**事实**：张力、未消解张力、认知内容、主题聚集。
@@ -162,8 +169,7 @@ export function gatherFacts(db, { experiences = null, troubles = null } = {}) {
  * @param {string} content
  * @returns {string}
  */
-export function themeOf(content) {
-  let s = String(content ?? '').replace(/[（(]v\d+[）)]/g, '');
+export function themeOf(content) {  let s = String(content ?? '').replace(/[（(]v\d+[）)]/g, '');
   s = String(s).split(/[。；;：:\n]/)[0] ?? '';
   s = s.trim().replace(/^[「」『』"'“”]+|[「」『』"'“”]+$/g, '');
   return s.slice(0, 40);
@@ -171,11 +177,38 @@ export function themeOf(content) {
 
 export { tokenizeBigram, jaccard };
 
+/**
+ * 截断文本（研究循环留痕用）。
+ *
+ * ⚠️ 2026-12-10：留痕功能是这轮加的（用户审阅 §5-3"保存重构研究实际获取的新证据"），
+ * 而 `clip` 之前只存在于 research.mjs —— 这里直接用会 ReferenceError。
+ */
+const clip = (s, n) => {
+  const x = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return x.length > n ? `${x.slice(0, n - 1)}…` : x;
+};
+
+/**
+ * 从工具结果文本里摘出 episode id。
+ *
+ * 工具结果形如 `[sess-abc#t12] (project/ok) ...` —— episode id 是
+ * `sessionId#tN`。正则要能认出它，且不把 `sessionId:seq` 形式误当 episode id
+ * （后者是事件序号，不是 episode）。
+ */
+export function episodeIdsIn(text) {
+  const out = [];
+  for (const m of String(text ?? '').matchAll(/\[([\w.-]+#t\d+)\]/g)) out.push(m[1]);
+  return out;
+}
+
 
 export const RECONSTRUCTION_PROMPT = `你是一个在长期工作中积累了大量认知的 Agent。
 现在有一个关键问题要你判断：
 
 # 一、现实材料
+
+## 前一阶段的研究意图（如果有，说明这次研究要继续深挖什么）
+{intent}
 
 ## 实践经历（反复遇到的问题、成功与失败）
 {experiences}
@@ -253,6 +286,7 @@ export function buildPrompt(facts) {
     .replace('{cognitions}', fmt(facts.cognitions))
     .replace('{troubles}', fmt(facts.troubles))
     .replace('{leads}', fmt(facts.leads))
+    .replace('{intent}', fmt(facts.intent ? [facts.intent] : []))
     .replace('{compare}', fmt(facts.compare));
 }
 
@@ -356,31 +390,64 @@ export function persistFramework(db, proposal, opts = {}) {
   const declared = String(proposal.origin ?? '').trim().toLowerCase();
   const origin = ORIGINS.has(declared) ? declared : DEFAULT_ORIGIN;
 
-  const id = `cog_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-  const now = Date.now();
-  db.prepare(
-    `INSERT INTO cognition(id, kind, scope, machine_id, project, content, evidence_refs,
-       counterexamples, related, supersedes, status, revision, confidence, created_at,
-       updated_at, last_recalled_at, recall_count, retired_reason, origin)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    id,
-    'framework',
-    'project',
-    proposal.machine_id ?? null,
-    proposal.project ?? null,
+  // ⚠️ 2026-12-10（用户审阅 §5-3）：**走标准写入路径**。
+  //
+  // 原来这里是**裸 INSERT** ⇒ 两个问题：
+  //   ① **绕过了 FTS 索引**（`insertCognition` 里才有 `indexCognition`）
+  //      ⇒ 这条框架**永远搜不到** —— 存了等于没存。
+  //      （这正是我们以前踩过的"绕过标准写入接口导致 FTS 失效"。）
+  //   ② scope 写死 'project'，machine/project 从 **proposal** 取
+  //      —— 而 proposal 里根本没有这两个字段 ⇒ 永远是 NULL + project 级。
+  //
+  // 现在走 `applyCandidate`（标准闸门）：同一套去重/证据/作用域规则，
+  // 而且 FTS 索引自动同步。
+  //
+  // ⚠️ framework 的闸门仍然是 candidate（`initialStatus` 里
+  // `framework_pending_validation`），所以"只能是 candidate"这个硬判据不变。
+  // ⚠️ 证据来源有**两处**，都要读：
+  //   - `opts.evidenceRefs` —— 调用方给的（研究循环查到的 episode id）
+  //   - `proposal.evidence` —— **模型自己声明的**（它在提案里列的证据）
+  // 原来只读 opts ⇒ 模型给的证据被丢掉了。
+  const evidence = [
+    ...(opts.evidenceRefs ?? []),
+    ...(Array.isArray(proposal.evidence) ? proposal.evidence : []),
+  ].map(String).filter(Boolean);
+  const candidate = {
+    kind: 'framework',
+    scope: opts.scope ?? 'machine',
+    confidence: opts.confidence ?? 0.5,
+    content: claim,
+    evidence,
+    origin,
+    new_question: String(proposal.new_question).slice(0, 400),
+    boundary: frameworkBoundary(proposal) || null,
+    counterexample: proposal.borrowed_from
+      ? `借自：${String(proposal.borrowed_from).slice(0, 200)}`
+      : null,
+  };
+  // ⚠️ 证据闸门：`applyCandidate` 拒绝**没有证据**的候选。
+  //
+  // 框架的证据从哪来？研究循环实际查到的 episode id（`opts.evidenceRefs`）。
+  // 没有证据的框架 = "听起来深刻的猜测" ⇒ 不该进认知库。
+  //
+  // 这正是"标准写入路径"的价值：绕过去的话这条约束就失效了。
+  if (!candidate.evidence.length) {
+    recordStage(db, { stage: 'reflect', signal: 'framework:no_evidence', value: 0 });
+    return { action: 'rejected', reason: 'no_evidence', claim, origin };
+  }
+  const applied = applyCandidate(db, candidate, {
+    machine_id: opts.machine_id ?? null,
+    project: opts.project ?? null,
+    episode_id: null,
+  });
+  return {
+    action: applied.action,
+    id: applied.id ?? null,
+    status: applied.status ?? 'candidate',
+    reason: applied.reason,
     claim,
-    JSON.stringify(opts.evidenceRefs ?? []),
-    frameworkBoundary(proposal) || null,
-    null,
-    null,
-    'candidate',            // ⚠️ 只能是 candidate
-    1,
-    opts.confidence ?? 0.5,
-    now, now, null, 0, null,
-    origin,                 // 由模型声明；没声明就是 induction（不再是硬编码 analogy）
-  );
-  return { action: 'inserted', id, status: 'candidate', claim, origin };
+    origin,
+  };
 }
 
 
@@ -470,6 +537,12 @@ export async function researchReconstruction(db, cfg, facts, opts = {}) {
 
   const transcript = [];
   const material = buildPrompt(facts);
+  // ⚠️ 2026-12-10（用户审阅 §5-3）：**研究实际查到的证据**。
+  //
+  // 工具结果里的 episode id（`sessionId#tN` 形式）被收集起来，
+  // 落库时作为框架的证据引用 —— 这样框架的证据是"研究查到的"，
+  // 而不是"反思层继承下来的二手摘要"。
+  const foundEvidence = new Set();
 
   for (let round = 0; round <= Math.max(1, rounds); round += 1) {
     const forced = round === Math.max(1, rounds);
@@ -520,13 +593,51 @@ export async function researchReconstruction(db, cfg, facts, opts = {}) {
     if (proposal) {
       stats.proposal = proposal;
       stats.problems = validateProposal(proposal);
+      stats.foundEvidence = [...foundEvidence];
+      // ⚠️ 2026-12-10（用户审阅 §5-3）：**研究循环也要留痕**。
+      //
+      // 原来研究循环**什么都不记** ⇒ 它的工具调用、找到的 episode id
+      // 全部丢失 ⇒ 落库的框架只能继承反思那一层的证据（而反思的证据
+      // 是二手摘要，不是研究实际查到的东西）。
+      recordTrail(db, {
+        seed_kind: 'reconstruct',
+        seed_ref: String(opts.seedRef ?? 'periodic'),
+        round,
+        conclusion: 'proposal',
+        note: clip(JSON.stringify(proposal), 1200),
+      });
       return stats;
     }
     for (const call of parsed.calls ?? []) {
       const fn = tools[call?.tool];
-      if (!fn) continue;
+      if (!fn) {
+        recordTrail(db, {
+          seed_kind: 'reconstruct', seed_ref: String(opts.seedRef ?? 'periodic'),
+          round, tool: String(call?.tool), note: 'unknown_tool',
+        });
+        continue;
+      }
       const result = fn(call.args ?? {});
       stats.toolCalls += 1;
+      // 从工具结果里摘出 episode id（`sessionId#tN` 形式）。
+      for (const ref of episodeIdsIn(result.text)) foundEvidence.add(ref);
+      // 记下这次查了什么、找到什么 —— 这是框架的**真实证据来源**。
+      recordTrail(db, {
+        seed_kind: 'reconstruct', seed_ref: String(opts.seedRef ?? 'periodic'),
+        round, tool: String(call?.tool), args: call.args,
+        hits: result.hits, note: clip(result.text, 800),
+      });
+      // 记录研究**实际查到**的 episode id —— 这些才是框架的证据。
+      for (const id of episodeIdsIn(result.text)) stats.evidence.push(id);
+      recordTrail(db, {
+        seed_kind: 'reconstruct',
+        seed_ref: String(opts.seedRef ?? 'periodic'),
+        round,
+        tool: call.tool,
+        args: call.args ?? {},
+        hits: result.hits,
+        note: clip(result.text, 800),
+      });
       transcript.push(
         '[round ' + round + '] ' + call.tool + ' -> ' + result.hits + ' hits\n'
         + String(result.text).slice(0, 2500),

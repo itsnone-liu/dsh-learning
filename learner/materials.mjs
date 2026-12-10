@@ -62,7 +62,7 @@
  *
  * @module dsh-learning/learner/materials
  */
-import { searchEpisodes } from '../store/db.mjs';
+import { searchEpisodes, resolveProject } from '../store/db.mjs';
 
 /**
  * 一条实践经历的形状（用 JSDoc 标注，因为这是 .mjs）。
@@ -134,6 +134,7 @@ export function loadExperiences(db, opts = {}) {
   const stats = {
     total: 0, digest: 0, success: 0, failure: 0, mixed: 0,
     crossMachineSkipped: 0, crossMachineLoaded: 0, duplicates: 0, failureSkipped: 0,
+    focusMatched: 0,
   };
 
   // ── 1. session digest（成功工作的主要来源）─────────────────────────
@@ -164,6 +165,10 @@ export function loadExperiences(db, opts = {}) {
   ).all(since, minDigestChars);
 
   const focus = new Set(focusProjects.filter(Boolean));
+  // 焦点项目先解析成规范名（别名表），再用规范名比对。
+  const focusCanonical = new Set(
+    [...focus].map((f) => resolveProject(db, machine_id, f).canonical).filter(Boolean),
+  );
   const scored = [];
   for (const r of rows) {
     const isForeign = machine_id && r.machine_id && r.machine_id !== machine_id;
@@ -180,12 +185,17 @@ export function loadExperiences(db, opts = {}) {
     //
     // ⚠️ 这条放宽依赖**焦点项目名来自可信来源**（事件由 Agent 报告，
     // 但作用域由 Runtime 给）。见下面的 focusMatches 判定。
+    //
+    // ⚠️ 2026-12-10（用户审阅 §5-4）：**用别名表解析，不再用字符串包含**。
+    //
+    // 原来"包含匹配"会把 "g1" 与 "g1-textbook" 互认（对），
+    // 但也会把 "foo" 与 "foobar" 互认（**错** —— 可能是完全不同的项目）。
+    //
+    // 现在：先查 project_alias 表（显式登记），查不到才**严格相等**。
     const projectName = String(r.project ?? '');
-    const isFocus = [...focus].some((f) => {
-      const fp = String(f);
-      if (!fp) return false;
-      return projectName === fp || projectName.includes(fp) || fp.includes(projectName);
-    });
+    const canonical = resolveProject(db, r.machine_id, projectName).canonical;
+    const isFocus = focusCanonical.size > 0 && focusCanonical.has(canonical);
+    if (isFocus) stats.focusMatched += 1;
     if (isForeign && !isFocus) {
       stats.crossMachineSkipped += 1;
       continue;

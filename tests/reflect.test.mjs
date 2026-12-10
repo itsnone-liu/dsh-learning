@@ -202,6 +202,26 @@ test('reconstruct：产出 framework 且必须带 new_question', () => {
     how_to_check: '用分钟线数据拟合',
     evidence: ['s1:1'],
   }, { machine_id: 'M', project: 'P' });
+  // ⚠️ 2026-12-10（用户审阅 §5-1）：**默认（要研究）时不直接存框架** ——
+  // 只存线索，让研究循环产出正式框架（否则一次探索产生两条重复候选）。
+  assert.ok(!res.cognition_id, '要研究的重构不该在这里存框架');
+  assert.ok(res.note_id, '应该存成待研究的线索');
+  assert.equal(res.action, 'clue_pending_research');
+  db.close();
+});
+
+test('reconstruct 且 needs_research:false ⇒ 直接存框架', () => {
+  const db = fixture();
+  const res = persistReflection(db, {
+    outcome: 'reconstruct',
+    reason: '现有框架处理不了',
+    direction: '把承接看成状态转换',
+    borrowed_from: '控制论的传递函数',
+    new_question: '承接强度对价格的敏感度函数形状是什么',
+    how_to_check: '用分钟线数据拟合',
+    evidence: ['s1:1'],
+    needs_research: false,
+  }, { machine_id: 'M', project: 'P' });
   assert.ok(res.cognition_id);
   const row = db.prepare('SELECT kind, status, content FROM cognition WHERE id = ?').get(res.cognition_id);
   assert.equal(row.kind, 'framework');
@@ -250,7 +270,10 @@ test('runReflection：校验不过 ⇒ 不落库任何东西', async () => {
       text: JSON.stringify({ outcome: 'reconstruct', reason: '想重构', direction: 'x' }),
     }),
   });
-  assert.equal(stats.outcome, 'reconstruct');
+  // ⚠️ 2026-12-10（用户审阅 §5-5）：outcome 必须是 **invalid**。
+  // 原来还是模型说的 'reconstruct' ⇒ CLI 的"invalid 不算完成"排除永远不触发
+  // ⇒ 反思机会被误标成已处理 ⇒ 下周不再试。
+  assert.equal(stats.outcome, 'invalid');
   assert.ok(stats.problems.length > 0, '缺 new_question/how_to_check 必须被指出');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM cognition').get().n, before,
     '校验不过就不该落库');
