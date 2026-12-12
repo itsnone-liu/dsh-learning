@@ -147,6 +147,19 @@ export const config = {
     providerByTier: {
       reconstruct: process.env.DSH_LEARNING_PROVIDER_RECONSTRUCT || 'llmapi',
     },
+    // 2026-12-12（R1）：经**受保护的模型网关**出站时，把调用者令牌带上。
+    // 形如 {"X-CI-Caller-Token": "..."}。
+    // ⚠️ 这不是上游凭据——上游 key 由网关持有；这里只是"我是谁"的证明。
+    extraHeaders: (() => {
+      const raw = process.env.DSH_LEARNING_EXTRA_HEADERS || '';
+      if (!raw.trim()) return {};
+      try {
+        const obj = JSON.parse(raw);
+        return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+      } catch {
+        return {};
+      }
+    })(),
     apiKey: process.env.DSH_LEARNING_API_KEY || '',
     apiKeyEnvCandidates: (process.env.DSH_LEARNING_KEY_ENVS || 'TOKENPLAN_API_KEY,DASHSCOPE_TOKENPLAN_API_KEY,DASHSCOPE_API_KEY').split(','),
     timeoutMs: int('DSH_LEARNING_LLM_TIMEOUT_MS', 120000),

@@ -169,7 +169,15 @@ export async function complete(prompt, cfg, { system = '', temperature = 0 } = {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${key}`,
+          // ⚠️ 2026-12-12（R1）：经受保护的模型网关调用时，
+          // 网关要**认证调用者身份**（本地 HTTP 地址不等于身份认证）。
+          // ⇒ 额外请求头从配置来（cfg.extraHeaders），
+          //    不硬编码、不进日志。
+          ...(cfg.extraHeaders ?? {}),
+        },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
