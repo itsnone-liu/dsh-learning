@@ -30,15 +30,38 @@ test('observer parser drops malformed lines individually, not the batch', () => 
   assert.ok(rejected.some((r) => r.reason === 'no_evidence'));
 });
 
+test('observer parser accepts the TURN-header evidence shape (#tN)', () => {
+  const { candidates, rejected } = parseObserver(
+    'CAND | lesson | project | 0.85 | 子代理不能再派子代理 | session-abc-123#t4, session-def-456#t1',
+  );
+  assert.equal(rejected.length, 0);
+  assert.equal(candidates.length, 1);
+  assert.deepEqual(candidates[0].evidence, ['session-abc-123#t4', 'session-def-456#t1']);
+
+  const mixed = parseObserver('CAND | lesson | project | 0.7 | 模型混用了冒号和 t | session-xyz:t2');
+  assert.equal(mixed.rejected.length, 0);
+  assert.deepEqual(mixed.candidates[0].evidence, ['session-xyz#t2']);
+});
+
+test('a pipe inside the content does not shift the evidence field', () => {
+  const { candidates, rejected } = parseObserver(
+    'CAND | lesson | machine | 0.6 | 报错 "UNKNOWN | stream is not async iterable" 时重试 spawn 可恢复 | s1:1',
+  );
+  assert.equal(rejected.length, 0);
+  assert.equal(candidates.length, 1);
+  assert.match(candidates[0].content, /UNKNOWN \| stream/);
+  assert.deepEqual(candidates[0].evidence, ['s1:1']);
+});
+
 test('NONE is recognised as an empty, successful answer', () => {
   const { none, candidates } = parseObserver('NONE');
   assert.equal(none, true);
   assert.equal(candidates.length, 0);
 });
 
-test('evidence refs must look like session:seq', () => {
-  const { refs, dropped } = parseEvidence('s1:12, not-a-ref, s2:9');
-  assert.deepEqual(refs, ['s1:12', 's2:9']);
+test('evidence refs must look like session:seq or session#tN', () => {
+  const { refs, dropped } = parseEvidence('s1:12, not-a-ref, s2:9, s3#t4, s4:t5');
+  assert.deepEqual(refs, ['s1:12', 's2:9', 's3#t4', 's4#t5']);
   assert.deepEqual(dropped, ['not-a-ref']);
 });
 

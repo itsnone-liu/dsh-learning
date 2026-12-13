@@ -44,7 +44,12 @@ export const DEFAULT_ORIGIN = 'induction';
 export const SCOPES = new Set(['machine', 'project', 'user']);
 export const OPS = new Set(['ADD', 'EDIT', 'MERGE', 'RETIRE']);
 
-const EVIDENCE_RE = /^[\w:./@-]+:\d+$/;
+// 2026-12-13：观察器实际上会看到 `TURN <episode_id>`，而 episode_id 的形状是
+// `sessionId#tN`。它照抄这个形状写证据，旧正则只认 `sessionId:seq`，于是整行
+// 以 no_evidence 被丢掉——实测 backfill 175 行里有一半是这个原因。
+// 三种写法都收：`session:seq` / `session#tN` / `session:tN`（模型混用）。
+// 前两种保持原样；`session:tN` 归一成 episode 形式，下游 parseEvidenceRef 能解析。
+const COLON_SEQ_RE = /^[\w:./@-]+:\d+$/;
 
 function splitLines(text) {
   return String(text ?? '')
@@ -53,7 +58,7 @@ function splitLines(text) {
     .filter(Boolean);
 }
 
-/** Accept only refs shaped `sessionId:seq`. */
+/** Accept refs shaped `sessionId:seq`, `sessionId#tN`, or `sessionId:tN`. */
 export function parseEvidence(raw) {
   const parts = String(raw ?? '')
     .split(/[,;\s]+/)
@@ -62,8 +67,10 @@ export function parseEvidence(raw) {
   const good = [];
   const bad = [];
   for (const p of parts) {
-    if (EVIDENCE_RE.test(p)) good.push(p);
-    else bad.push(p);
+    const ep = /^(.+?)#t?(\d+)$/.exec(p) || /^(.+?):t(\d+)$/.exec(p);
+    if (ep) { good.push(`${ep[1]}#t${ep[2] ?? ep[3]}`); continue; }
+    if (COLON_SEQ_RE.test(p)) { good.push(p); continue; }
+    bad.push(p);
   }
   return { refs: good, dropped: bad };
 }
@@ -107,11 +114,17 @@ export function parseObserver(text, { maxContentChars = 400 } = {}) {
   for (const line of lines) {
     if (/^NONE$/i.test(line)) continue;
     const parts = line.split('|').map((s) => s.trim());
+    // 内容里带 `|`（shell 管道、`"UNKNOWN | stream..."`）时，旧写法把第 6 段
+    // 当证据，证据永远解析不出来。字段是两端固定的：前 4 段 + 证据在最后一段，
+    // 中间的全部归内容。允许模型在末尾多打一个 `|`。
+    if (parts.length > 6 && parts[parts.length - 1] === '') parts.pop();
     if (parts.length < 6 || parts[0].toUpperCase() !== 'CAND') {
       rejected.push({ line, reason: 'not_a_cand_line' });
       continue;
     }
-    const [, kind, scope, confidenceRaw, content, evidenceRaw] = parts;
+    const [, kind, scope, confidenceRaw] = parts;
+    const evidenceRaw = parts[parts.length - 1];
+    const content = parts.slice(4, -1).join(' | ');
     if (!KINDS.has(kind)) { rejected.push({ line, reason: `bad_kind:${kind}` }); continue; }
     if (!SCOPES.has(scope)) { rejected.push({ line, reason: `bad_scope:${scope}` }); continue; }
     const confidence = Number.parseFloat(confidenceRaw);
