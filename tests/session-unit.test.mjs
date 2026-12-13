@@ -7,6 +7,7 @@ import {
   renderEpisodeCompact, packChunks, planSessionUnit, groupNotes, renderSessionHeader,
 } from '../learner/sessionize.mjs';
 import { digestSession, observeSessions, unitConfig, buildUnits } from '../learner/observe-session.mjs';
+import { LlmError } from '../learner/llm.mjs';
 import { openStore, upsertEpisode, listPendingSessions, getSessionLearned } from '../store/db.mjs';
 
 // ── fixtures ────────────────────────────────────────────────────────────────────
@@ -31,13 +32,26 @@ function episode(n, { attempts = 3, chars = 40, outcome = 'ok', session = 's1', 
 }
 
 function cfg(overrides = {}) {
-  // Exactly the shape observeSessions consumes (and unitConfig produces).
+  // Exactly the shape digestSession consumes (unitConfig's output).
   return unitConfig({
     llm: { maxPromptChars: 14_000, maxCallsPerRun: 50 },
     unitChunkChars: 2000, unitEpisodeChars: 1600, unitDigestChars: 3000,
     unitNoteChars: 400, unitMaxDepth: 2,
     ...overrides,
   });
+}
+
+// observeSessions re-normalises its argument, so it needs the raw unit* keys.
+// Keep the old default chunk size (6000) unless a test overrides it — otherwise
+// grouped-tiny tests would unexpectedly become chunked.
+function rawCfg(overrides = {}) {
+  return {
+    ...cfg(),
+    unitChunkChars: 6000, unitEpisodeChars: 1600, unitDigestChars: 9000,
+    unitNoteChars: 900, unitMaxDepth: 3,
+    unitMaxCalls: 8, unitMaxBlocked: 2,
+    ...overrides,
+  };
 }
 
 const store = () => openStore(join(mkdtempSync(join(tmpdir(), 'dshl-unit-')), 'learning.db'));
@@ -129,6 +143,47 @@ test('the call budget stops a session mid-digest instead of overspending', async
     /call_budget/,
   );
   assert.equal(calls, 2);
+});
+
+// ── 单个 unit 不能吃光整晚（2026-12-13）────────────────────────────────────
+//
+// 实测背景：处暑每晚 20 次调用全耗在一个 20 集会话的 L1 二分重试上（百炼
+// data_inspection_failed），L2 一次都没跑到；该会话没有 watermark，下一晚
+// 又被选中 ⇒ 连续 4 晚 0 认知。
+
+test('a unit that keeps tripping moderation is closed and leaves the queue', async () => {
+  const db = store();
+  for (let i = 0; i < 12; i += 1) upsertEpisode(db, episode(i, { session: 'blk' }));
+  let calls = 0;
+  const completeFn = async () => {
+    calls += 1;
+    throw new LlmError('llm http 400', {
+      status: 400,
+      body: '{"error":{"code":"data_inspection_failed"}}',
+    });
+  };
+  const stats = await observeSessions(db, rawCfg({ unitChunkChars: 500 }), { limit: 1, maxCalls: 20, completeFn });
+  assert.equal(stats.blockedSessions, 1);
+  assert.equal(stats.moderationBlocks, 2, 'stops at the second refusal, not after the whole session');
+  assert.ok(calls <= 3, `expected <=3 calls, got ${calls}`);
+  assert.equal(getSessionLearned(db, 'blk').learn_state, 'blocked');
+  assert.equal(listPendingSessions(db).length, 0, 'blocked session must not be retried every night');
+});
+
+test('a unit that exceeds its own call budget leaves room for the next unit', async () => {
+  const db = store();
+  for (let i = 0; i < 60; i += 1) upsertEpisode(db, episode(i, { session: 'big', chars: 80 }));
+  for (let i = 0; i < 3; i += 1) upsertEpisode(db, episode(i, { session: 'small' }));
+  let calls = 0;
+  const completeFn = async () => { calls += 1; return 'note'; };
+  const stats = await observeSessions(
+    db, rawCfg({ unitMaxCalls: 2, unitChunkChars: 2000 }),
+    { limit: 2, maxCalls: 10, completeFn },
+  );
+  assert.equal(stats.unitCapped, 1, 'the big unit is abandoned after its own cap');
+  assert.ok(calls <= 10, `night budget must hold: ${calls}`);
+  assert.equal(getSessionLearned(db, 'small') !== null, true, 'the next unit still runs');
+  assert.ok(listPendingSessions(db).some((s) => s.session_id === 'big'), 'capped unit stays pending for next night');
 });
 
 // ── end to end against a real store ────────────────────────────────────────────

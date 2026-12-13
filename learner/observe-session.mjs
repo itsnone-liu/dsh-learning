@@ -32,10 +32,18 @@ export function unitConfig(config) {
     noteChars: config.unitNoteChars,
     maxDepth: config.unitMaxDepth,
     maxPromptChars: config.llm.maxPromptChars,
+    // 2026-12-13：单个 unit 的硬上限。缺省值让直接调用 digestSession 的
+    // 测试/脚本仍能工作（它们没有这两个字段）。
+    maxUnitCalls: config.unitMaxCalls ?? 8,
+    maxBlocked: config.unitMaxBlocked ?? 2,
   };
 }
 
 class BudgetStop extends Error {}
+/** 单个 unit 用完自己的调用名额：放弃本 unit，但不标记已学，留待下一晚。 */
+class UnitBudgetStop extends Error {}
+/** 单个 unit 连续被内容审核拒绝：标记 blocked，让它离开队列，不再每晚重试。 */
+class UnitBlockedStop extends Error {}
 
 /** `complete()` returns {text,...}; tests may return a bare string. Accept both. */
 const asText = (out) => (typeof out === 'string' ? out : String(out?.text ?? ''));
@@ -46,10 +54,22 @@ const asText = (out) => (typeof out === 'string' ? out : String(out?.text ?? '')
  * Content the provider refuses is bisected, not dropped silently: a 36-episode
  * session must not be lost because one chunk tripped a moderation filter. When a
  * single episode is still refused it is skipped and counted — the caller reports it.
+ *
+ * 2026-12-13：两级上限防止一个 unit 吃光整晚。
+ *   - counters.maxCalls     —— 整轮调用预算（原有）
+ *   - counters.unitMaxCalls —— 本 unit 的调用名额（新增）
+ * 后者让一个巨大的会话最多花 N 次调用，剩余预算留给后续 unit；被中断的
+ * unit 不写 watermark，下一晚重试。
  */
 async function notesForChunk(chunk, cfg, completeFn, counters) {
   if (counters.calls >= counters.maxCalls) throw new BudgetStop('call_budget');
+  // 只有 observeSessions 会设 unitMaxCalls；直接调 digestSession 的测试/脚本
+  // 不设就保持旧行为（只受 maxCalls 约束）。
+  if (Number.isFinite(counters.unitMaxCalls) && (counters.unitCalls ?? 0) >= counters.unitMaxCalls) {
+    throw new UnitBudgetStop('unit_call_budget');
+  }
   counters.calls += 1;
+  counters.unitCalls = (counters.unitCalls ?? 0) + 1;
   const system = SUMMARIZER_SYSTEM.replace('{NOTE_CHARS}', String(cfg.noteChars));
   const out = await completeFn(
     `Compress this slice of a session's trace into at most ${cfg.noteChars} characters.\n\n${chunk}`,
@@ -64,12 +84,20 @@ async function notesForChunk(chunk, cfg, completeFn, counters) {
 /**
  * Compress one chunk, bisecting on provider content blocks.
  * @returns {Promise<{note:string|null, blocked:number}>}
+ *
+ * 2026-12-13：二分是有代价的。每次被拒都会分裂成两次调用，一个 20 集的
+ * 露骨会话可以耗掉 20+ 次调用。所以这里按 unit 计数：连续拒绝达到
+ * cfg.maxBlocked 就抛 UnitBlockedStop，由调用方把该 unit 标 blocked。
  */
 async function noteWithSalvage(chunk, cfg, completeFn, counters) {
   try {
     return { note: await notesForChunk(chunk, cfg, completeFn, counters), blocked: 0 };
   } catch (error) {
     if (!isContentBlocked(error)) throw error;
+    counters.unitBlocked = (counters.unitBlocked ?? 0) + 1;
+    if (counters.unitBlocked >= (cfg.maxBlocked ?? 2)) {
+      throw new UnitBlockedStop('content_blocked');
+    }
     // Split on turn boundaries; a chunk with one turn cannot be salvaged further.
     const parts = chunk.split(/\n(?=TURN )/);
     if (parts.length < 2) return { note: null, blocked: 1 };
@@ -223,6 +251,9 @@ export async function observeSessions(db, config, {
     sessions: 0, calls: 0, none: 0, candidates: 0, inserted: 0, reinforced: 0,
     rejected: 0, parseRejected: 0, chunkedSessions: 0, notesUsed: 0, blockedChunks: 0,
     blockedSessions: 0,
+    // 2026-12-13：审核阻断事件总数 + 因单 unit 调用上限被放弃的 unit 数。
+    // 以前 digest 被 BudgetStop 中断时这两个数都不留痕，日志只剩 call_budget。
+    moderationBlocks: 0, unitCapped: 0,
     errors: [], stopped: null, dryRun, order,
   };
 
@@ -236,11 +267,16 @@ export async function observeSessions(db, config, {
   stats.units = units.length;
   if (units.length === 0) return stats;
 
-  const counters = { calls: 0, maxCalls };
+  const counters = {
+    calls: 0, maxCalls, unitCalls: 0, unitBlocked: 0, unitMaxCalls: cfg.maxUnitCalls,
+  };
   let consecutiveErrors = 0;
 
   for (const unit of units) {
     const session = unit.sessions[0];
+    // 每个 unit 重新计自己的调用/阻断名额。
+    counters.unitCalls = 0;
+    counters.unitBlocked = 0;
     // Episodes for the whole unit, in time order across its sessions.
     const episodes = unit.sessions.flatMap((s) => {
       const learned = sessionEpisodesAfter(db, s.session_id, s.learned_until ?? 0);
@@ -252,7 +288,50 @@ export async function observeSessions(db, config, {
     try {
       digest = await digestSession(session, episodes, cfg, completeFn, counters);
     } catch (error) {
-      if (error instanceof BudgetStop) { stats.stopped = 'call_budget'; break; }
+      stats.moderationBlocks += counters.unitBlocked;
+      if (error instanceof BudgetStop) {
+        stats.stopped = 'call_budget';
+        recordStage(db, {
+          episode_id: episodes[episodes.length - 1].episode_id, stage: 'session',
+          signal: 'call_budget', value: counters.unitBlocked,
+        });
+        break;
+      }
+      if (error instanceof UnitBlockedStop) {
+        // 二分重试已经证明这段文本过不了内容审核。继续拆下去只会烧掉整晚预算，
+        // 而且该会话没有 watermark，下一晚还会被选中——所以这里必须把它关掉。
+        const lastEp = episodes[episodes.length - 1];
+        stats.blockedSessions += 1;
+        recordStage(db, {
+          episode_id: lastEp.episode_id, stage: 'session',
+          signal: 'provider_blocked', value: counters.unitBlocked,
+        });
+        if (!dryRun) {
+          // 组 unit 里可能是别的会话触发的审核，直接整组标记会误伤；
+          // 单会话 unit 才是确定的，标记 blocked 让它离开队列。
+          if (unit.sessions.length === 1) {
+            markSessionLearned(db, {
+              session_id: session.session_id, machine_id: session.machine_id, project: session.project,
+              learned_until: Math.max(...episodes.map((e) => e.ended_at ?? e.started_at ?? 0)),
+              episodes_learned: episodes.length, digest_mode: 'blocked', learn_state: 'blocked',
+              notes: `provider_content_block: ${counters.unitBlocked} chunks refused by moderation before digest completed`,
+            });
+            for (const ep of episodes) markEpisodeObserved(db, ep.episode_id);
+          }
+        }
+        log({ session: session.session_id, mode: 'blocked', blocked: counters.unitBlocked, grouped: unit.sessions.length > 1 });
+        continue;
+      }
+      if (error instanceof UnitBudgetStop) {
+        // 没学完，但不写 watermark：下一晚还有机会。限制每次的损失即可。
+        stats.unitCapped += 1;
+        recordStage(db, {
+          episode_id: episodes[episodes.length - 1].episode_id, stage: 'session',
+          signal: 'unit_call_budget', value: counters.unitCalls,
+        });
+        log({ session: session.session_id, mode: 'unit_capped', calls: counters.unitCalls });
+        continue;
+      }
       const message = error instanceof LlmError ? error.message : String(error?.message ?? error);
       stats.errors.push({ session: session.session_id, stage: 'digest', error: message });
       // Only a real model problem may stop the run. A bug in our own code must not
@@ -260,6 +339,7 @@ export async function observeSessions(db, config, {
       if (error instanceof LlmError && ++consecutiveErrors >= 2) { stats.stopped = 'llm_unavailable'; break; }
       continue;
     }
+    stats.moderationBlocks += counters.unitBlocked;
     if (digest.mode === 'chunked') { stats.chunkedSessions += 1; stats.notesUsed += digest.notes; }
     stats.blockedChunks += digest.blocked ?? 0;
 

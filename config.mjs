@@ -187,6 +187,11 @@ export const config = {
   unitNoteChars: int('DSH_LEARNING_UNIT_NOTE_CHARS', 900),
   unitMaxDepth: int('DSH_LEARNING_UNIT_MAX_DEPTH', 3),
   sessionUnitsPerRun: int('DSH_LEARNING_UNITS_PER_RUN', 6),
+  // 2026-12-13：单个 unit 的调用上限 / 审核阻断上限。
+  // 背景：一个 20 集的会话被内容审核拒绝后，二分重试把整晚 20 次调用吃光，
+  // L2 一次都没跑到；且该会话没有 watermark，每晚被重新选中——学习永久停摆。
+  unitMaxCalls: int('DSH_LEARNING_UNIT_CALLS', 8),
+  unitMaxBlocked: int('DSH_LEARNING_UNIT_BLOCKED', 2),
 
   // Researcher loop (docs/08 §3): bounded, and the bound is the only reason a
   // "free" research loop cannot spend a night exploring forever.
